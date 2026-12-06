@@ -1,0 +1,61 @@
+name: Release FA installer
+
+# Fork only (mehmet2030/rustyfiles): build the Windows x64 Setup.exe for the
+# Persian branch with Velopack, unsigned. No signing secrets exist in this
+# fork, so the installer is unsigned and Windows SmartScreen will warn.
+# Trigger by hand (workflow_dispatch) with the fa version, e.g. 1.1.3-fa.1.
+# It does NOT publish a GitHub release and does NOT push any tag (a v* tag
+# would also trigger the inherited upstream release workflow).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Velopack version (SemVer, e.g. 1.1.3-fa.1)"
+        required: true
+        default: "1.1.3-fa.1"
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - name: Build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: release-fa-x64
+          save-if: false
+      - name: Build
+        # (rf-shellguard: puts Explorer's taskbar back if the dock dies;
+        #  rf-elevate: the helper behind the jobs that need administrator rights)
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate
+      - name: Collect files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory publish | Out-Null
+          Copy-Item target/release/rustyfiles.exe, target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release/rustyfiles-elevated.exe, target/release/rustyfiles_dialog.dll, LICENSE publish
+      - name: Install vpk
+        # same version as the velopack crate in crates/rf-app/Cargo.toml
+        run: dotnet tool install -g vpk --version 1.2.161
+      - name: Previous release (for delta updates)
+        continue-on-error: true
+        # (this fork has no releases yet, so there is no delta: packed without one)
+        run: vpk download github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }}
+      - name: Pack
+        run: vpk pack -u rustyfiles -v ${{ inputs.version }} -p publish -e rustyfiles.exe --packTitle rustyfiles --packAuthors "Özer Güzel" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a"
+      - name: Upload Setup.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-fa-Setup
+          path: |
+            Releases/rustyfiles-win-Setup.exe
+            Releases/rustyfiles-win-Portable.zip
+          if-no-files-found: error
+          retention-days: 30
