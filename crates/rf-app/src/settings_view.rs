@@ -919,8 +919,9 @@ pub(crate) fn card_body_marked(p: &Palette, icon: L, title: SharedString, experi
                                 .gap_2()
                                 .items_center()
                                 // (the title wraps inside the words' room: a long one, as the dock's ignored-apps row has, otherwise
-                                // stands on one line under the control and off the card, issue 3554)
-                                .child(div().flex_1().min_w_0().whitespace_normal().text_sm().child(title.clone()))
+                                // stands on one line under the control and off the card, issue 3554; right to left: the isolate
+                                // keeps a Persian title's direction so it wraps inside its card, second line from the right, issue 769)
+                                .child(div().flex_1().min_w_0().whitespace_normal().text_sm().child(crate::rtl::display_text(&title)))
                                 .when(experimental, |r| r.child(experimental_pill(p))),
                         )
                         .children(desc.map(|d| desc_view(p, &title, d))),
@@ -1106,7 +1107,9 @@ pub(crate) fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElem
             v_flex()
                 .flex_1()
                 .min_w(px(WORDS_MIN))
-                .child(div().min_w_0().whitespace_normal().text_sm().child(title.to_string()))
+                // (right to left: the isolate keeps a Persian title's direction so it wraps inside its row,
+                // second line from the right; issue 769)
+                .child(div().min_w_0().whitespace_normal().text_sm().child(crate::rtl::display_text(title)))
                 .children(desc.map(|d| desc_view(p, title, d.to_string().into()))),
         )
         .child(beside(control));
@@ -1131,7 +1134,9 @@ fn sub_icon(p: &Palette, icon: L, title: &str, desc: Option<&str>, control: AnyE
             v_flex()
                 .flex_1()
                 .min_w(px(WORDS_MIN))
-                .child(div().min_w_0().whitespace_normal().text_sm().child(title.to_string()))
+                // (right to left: the isolate keeps a Persian title's direction so it wraps inside its row,
+                // second line from the right; issue 769)
+                .child(div().min_w_0().whitespace_normal().text_sm().child(crate::rtl::display_text(title)))
                 .children(desc.map(|d| desc_view(p, title, d.to_string().into()))),
         )
         .child(beside(control));
@@ -1181,7 +1186,8 @@ pub(crate) fn section(p: &Palette, title: &str) -> AnyElement {
     if CURRENT_PART.with(|c| c.get()).is_some_and(|sub| heading_repeats(title, crate::i18n::t(nav::info(sub).shown_name()))) {
         return div().into_any_element();
     }
-    div().pt_5().pb_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title.to_string()).into_any_element()
+    // (right to left: the isolate keeps a Persian title's direction; issue 769)
+    div().pt_5().pb_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(crate::rtl::display_text(title)).into_any_element()
 }
 
 fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&str>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
