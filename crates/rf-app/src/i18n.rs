@@ -763,11 +763,14 @@ mod tests {
         set_scope(TranslationScope::SettingsAndMenus);
         // a Settings text renders in Persian
         assert_eq!(t("Dil"), "زبان");
-        // a file-list text falls back to English
-        assert_eq!(t("Yeni klasör"), "New folder");
+        // a file-list text falls back to English ("Bu klasör boş" is the empty-folder
+        // message: it is not among the Settings + menu ids, and "Yeni klasör" would
+        // not do here, it is the file menu's New folder)
+        assert!(SETTINGS_MENU_IDS.binary_search(&key_id("Bu klasör boş")).is_err());
+        assert_eq!(t("Bu klasör boş"), "This folder is empty");
         // full scope renders the file-list text in Persian
         set_scope(TranslationScope::Full);
-        assert_eq!(t("Yeni klasör"), "پوشه جدید");
+        assert_eq!(t("Bu klasör boş"), "این پوشه خالی است");
         set(Lang::Tr);
         set_scope(TranslationScope::SettingsAndMenus);
     }
