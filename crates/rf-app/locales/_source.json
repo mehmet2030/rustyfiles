@@ -16649,5 +16649,17 @@
   "key": "Ferry",
   "tr": "Ferry",
   "en": "Ferry"
+ },
+ {
+  "id": "de5459b2",
+  "key": "Bu modda ayarlar ve menüler Farsça, uygulamanın geri kalanı İngilizce kalır.",
+  "tr": "Bu modda ayarlar ve menüler Farsça, uygulamanın geri kalanı İngilizce kalır.",
+  "en": "In this mode the settings and menus are Persian, and the rest of the app stays English."
+ },
+ {
+  "id": "0263b240",
+  "key": "GPUI henüz RTL'yi bütünüyle desteklemiyor; bazı Farsça metinler ters veya yanlış hizalanmış görünebilir.",
+  "tr": "GPUI henüz RTL'yi bütünüyle desteklemiyor; bazı Farsça metinler ters veya yanlış hizalanmış görünebilir.",
+  "en": "GPUI does not fully support right-to-left yet; some Persian texts may look reversed or misaligned."
  }
 ]

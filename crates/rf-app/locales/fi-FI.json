@@ -2749,5 +2749,7 @@
  "539307de": "Downloads",
  "64fda4d7": "Projects",
  "13d59b25": "HyperSearch",
- "d00c5f5b": "Ferry"
+ "d00c5f5b": "Ferry",
+ "de5459b2": "In this mode the settings and menus are Persian, and the rest of the app stays English.",
+ "0263b240": "GPUI does not fully support right-to-left yet; some Persian texts may look reversed or misaligned."
 }

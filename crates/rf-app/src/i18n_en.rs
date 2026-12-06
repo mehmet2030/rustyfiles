@@ -2747,4 +2747,6 @@ pub const EN: &[(&str, &str)] = &[
     ("Projects", "Projects"),
     ("HyperSearch", "HyperSearch"),
     ("Ferry", "Ferry"),
+    ("Bu modda ayarlar ve menüler Farsça, uygulamanın geri kalanı İngilizce kalır.", "In this mode the settings and menus are Persian, and the rest of the app stays English."),
+    ("GPUI henüz RTL'yi bütünüyle desteklemiyor; bazı Farsça metinler ters veya yanlış hizalanmış görünebilir.", "GPUI does not fully support right-to-left yet; some Persian texts may look reversed or misaligned."),
 ];

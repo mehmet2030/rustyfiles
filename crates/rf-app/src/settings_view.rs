@@ -1143,22 +1143,6 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
         card(
             p,
-            L::Languages,
-            t!("Çeviri kapsamı"),
-            Some(t!("Yalnızca Farsça için geçerlidir: tam çeviri her şeyi çevirir, ayarlar ve menüler yalnız ayarları ve menüleri çevirir.")),
-            dropdown(
-                "translation-scope",
-                p,
-                s.translation_scope,
-                vec![
-                    (crate::i18n::TranslationScope::SettingsAndMenus, t!("Yalnızca ayarlar ve menüler").into()),
-                    (crate::i18n::TranslationScope::Full, t!("Tam çeviri").into()),
-                ],
-                |s, v| s.translation_scope = v,
-            ),
-        ),
-        card(
-            p,
             L::CalendarClock,
             t!("Tarih biçimi"),
             Some(t!("Uygulama: yakın zamanlar \"5 dakika önce\", eskileri Windows'un biçiminde; Sistem: her zaman Windows'un tarih ve saat biçimi; Evrensel: 2026-11-05 13:45")),
@@ -1175,6 +1159,34 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             ),
         ),
     ];
+    // (the translation scope only matters for Persian: it is the only language with a partial
+    // translation, so the card is only there when Persian is picked)
+    if s.language.code() == "fa-IR" {
+        let description = if s.translation_scope == crate::i18n::TranslationScope::Full {
+            t!("GPUI henüz RTL'yi bütünüyle desteklemiyor; bazı Farsça metinler ters veya yanlış hizalanmış görünebilir.")
+        } else {
+            t!("Bu modda ayarlar ve menüler Farsça, uygulamanın geri kalanı İngilizce kalır.")
+        };
+        v.insert(
+            1,
+            card(
+                p,
+                L::Languages,
+                t!("Çeviri kapsamı"),
+                Some(description),
+                dropdown(
+                    "translation-scope",
+                    p,
+                    s.translation_scope,
+                    vec![
+                        (crate::i18n::TranslationScope::SettingsAndMenus, t!("Yalnızca ayarlar ve menüler").into()),
+                        (crate::i18n::TranslationScope::Full, t!("Tam çeviri").into()),
+                    ],
+                    |s, v| s.translation_scope = v,
+                ),
+            ),
+        );
+    }
     let startup_dd = dropdown(
         "startup",
         p,
