@@ -3453,5 +3453,11 @@
  "887f90a3": "Pikanäppäin pysäyttää ensimmäisen irrotettavan USB-aseman pakolla; jos asema on jo pysäytetty, se yhdistää sen uudelleen. Pakotettu pysäytys tarvitsee järjestelmänvalvojan apuohjelman",
  "bf8e9214": "Valitse pikanäppäin",
  "c161746a": "Käynnistä uudelleen ja sammuta kysymättä ensin",
- "6c03d733": "Ohita vahvistusvaihe, kun valitset Käynnistä uudelleen tai Sammuta Käynnistä-paneelin tai telakan valikon virtavalikosta"
+ "6c03d733": "Ohita vahvistusvaihe, kun valitset Käynnistä uudelleen tai Sammuta Käynnistä-paneelin tai telakan valikon virtavalikosta",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

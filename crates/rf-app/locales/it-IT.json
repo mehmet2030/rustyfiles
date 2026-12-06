@@ -3453,5 +3453,11 @@
  "887f90a3": "La scorciatoia arresta forzatamente la prima unità USB rimovibile; se un'unità è già arrestata, la riconnette. L'arresto forzato richiede l'assistente amministratore",
  "bf8e9214": "Scegli una scorciatoia",
  "c161746a": "Riavvia e spegni senza chiedere prima",
- "6c03d733": "Salta il passaggio di conferma quando scegli Riavvia o Spegni dal menu di alimentazione del pannello Start o dal menu del Dock"
+ "6c03d733": "Salta il passaggio di conferma quando scegli Riavvia o Spegni dal menu di alimentazione del pannello Start o dal menu del Dock",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

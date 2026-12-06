@@ -3453,5 +3453,11 @@
  "887f90a3": "El atajo fuerza la detención de la primera unidad USB extraíble; si una unidad está detenida, la reconecta. Forzar la detención necesita el asistente de administrador",
  "bf8e9214": "Elige un atajo",
  "c161746a": "Reiniciar y apagar sin preguntar antes",
- "6c03d733": "Omite el paso de confirmación al elegir Reiniciar o Apagar en el menú de energía del panel Inicio o del menú del Dock"
+ "6c03d733": "Omite el paso de confirmación al elegir Reiniciar o Apagar en el menú de energía del panel Inicio o del menú del Dock",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

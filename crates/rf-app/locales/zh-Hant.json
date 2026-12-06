@@ -3453,5 +3453,11 @@
  "887f90a3": "此快捷鍵會強制停止第一個可移除的 USB 隨身碟；若該磁碟機已停止，則改為重新連線。強制停止需要系統管理員協助程式",
  "bf8e9214": "選擇快捷鍵",
  "c161746a": "重新啟動與關機時不先詢問",
- "6c03d733": "在「開始」面板或停駐列功能表的電源選單中選擇「重新啟動」或「關機」時，略過確認步驟"
+ "6c03d733": "在「開始」面板或停駐列功能表的電源選單中選擇「重新啟動」或「關機」時，略過確認步驟",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

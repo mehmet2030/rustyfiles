@@ -3453,5 +3453,11 @@
  "887f90a3": "이 바로 가기는 첫 번째 이동식 USB 드라이브를 강제로 중지합니다. 이미 중지되어 있으면 대신 다시 연결합니다. 강제 중지에는 관리자 도우미가 필요합니다",
  "bf8e9214": "바로 가기 선택",
  "c161746a": "묻지 않고 다시 시작 및 종료",
- "6c03d733": "시작 패널 또는 Dock 메뉴의 전원 메뉴에서 다시 시작이나 종료를 고를 때 확인 단계를 건너뜁니다"
+ "6c03d733": "시작 패널 또는 Dock 메뉴의 전원 메뉴에서 다시 시작이나 종료를 고를 때 확인 단계를 건너뜁니다",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

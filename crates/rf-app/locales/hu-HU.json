@@ -3453,5 +3453,11 @@
  "887f90a3": "A parancsikon az első eltávolítható USB-meghajtót kényszerítve leállítja; ha egy meghajtó le van állítva, újracsatlakoztatja. A kényszerített leállításhoz a rendszergazdai segédprogram kell",
  "bf8e9214": "Válasszon parancsikont",
  "c161746a": "Újraindítás és leállítás előzetes kérdés nélkül",
- "6c03d733": "A megerősítő lépés kimarad, amikor a Start panel vagy a Dock menüjének energiamenüjében az Újraindítás vagy a Leállítás van kiválasztva"
+ "6c03d733": "A megerősítő lépés kimarad, amikor a Start panel vagy a Dock menüjének energiamenüjében az Újraindítás vagy a Leállítás van kiválasztva",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

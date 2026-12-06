@@ -3453,5 +3453,11 @@
  "887f90a3": "यह शॉर्टकट पहली हटाने योग्य USB ड्राइव को ज़बरदस्ती बंद करता है; ड्राइव बंद हो तो उसे फिर से जोड़ता है। ज़बरदस्ती बंद करने के लिए प्रशासक सहायक चाहिए",
  "bf8e9214": "शॉर्टकट चुनें",
  "c161746a": "बिना पहले पूछे पुनः आरंभ और बंद करें",
- "6c03d733": "Start पैनल या डॉक मेनू के पावर मेनू में पुनः आरंभ या बंद करना चुनने पर पुष्टि चरण छोड़ें"
+ "6c03d733": "Start पैनल या डॉक मेनू के पावर मेनू में पुनः आरंभ या बंद करना चुनने पर पुष्टि चरण छोड़ें",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

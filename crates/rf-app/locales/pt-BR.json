@@ -3453,5 +3453,11 @@
  "887f90a3": "O atalho para à força o primeiro pen drive USB removível; se uma unidade já estiver parada, ele a reconecta. Parar à força precisa do auxiliar de administrador",
  "bf8e9214": "Escolha um atalho",
  "c161746a": "Reiniciar e desligar sem perguntar antes",
- "6c03d733": "Pular a etapa de confirmação ao escolher Reiniciar ou Desligar no menu de energia do painel Iniciar ou no menu do Dock"
+ "6c03d733": "Pular a etapa de confirmação ao escolher Reiniciar ou Desligar no menu de energia do painel Iniciar ou no menu do Dock",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

@@ -3453,5 +3453,11 @@
  "887f90a3": "Skratka vynútene zastaví prvý vymeniteľný USB disk; ak je disk zastavený, znova ho pripojí. Vynútené zastavenie vyžaduje pomocníka správcu",
  "bf8e9214": "Vyberte skratku",
  "c161746a": "Reštartovať a vypnúť bez opýtania",
- "6c03d733": "Preskočiť potvrdenie pri výbere Reštartovať alebo Vypnúť v ponuke napájania v paneli Štart alebo v ponuke docku"
+ "6c03d733": "Preskočiť potvrdenie pri výbere Reštartovať alebo Vypnúť v ponuke napájania v paneli Štart alebo v ponuke docku",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

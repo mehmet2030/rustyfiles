@@ -3453,5 +3453,11 @@
  "887f90a3": "Pintasan ini memaksa berhenti flashdisk USB pertama yang dapat dilepas; jika drive sudah berhenti, pintasan menyambungkannya kembali. Memaksa berhenti memerlukan pembantu administrator",
  "bf8e9214": "Pilih pintasan",
  "c161746a": "Mulai ulang dan matikan tanpa bertanya dulu",
- "6c03d733": "Lewati langkah konfirmasi saat memilih Mulai ulang atau Matikan di menu daya panel Start atau menu Dock"
+ "6c03d733": "Lewati langkah konfirmasi saat memilih Mulai ulang atau Matikan di menu daya panel Start atau menu Dock",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

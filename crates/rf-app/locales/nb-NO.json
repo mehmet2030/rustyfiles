@@ -3453,5 +3453,11 @@
  "887f90a3": "Snarveien tvinger stopp av den første flyttbare USB-stasjonen; er en stasjon stoppet, kobles den til igjen i stedet. Tving stopp krever administratorhjelperen",
  "bf8e9214": "Velg en snarvei",
  "c161746a": "Start på nytt og slå av uten å spørre først",
- "6c03d733": "Hopp over bekreftelsessteget når du velger Start på nytt eller Slå av i strømmenyen i Start-panelet eller dockens meny"
+ "6c03d733": "Hopp over bekreftelsessteget når du velger Start på nytt eller Slå av i strømmenyen i Start-panelet eller dockens meny",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

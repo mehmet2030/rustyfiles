@@ -3453,5 +3453,11 @@
  "887f90a3": "このショートカットは最初のリムーバブル USB ドライブを強制停止します。ドライブが停止している場合は、代わりに再接続します。強制停止には管理者ヘルパーが必要です",
  "bf8e9214": "ショートカットを選択",
  "c161746a": "確認せずに再起動とシャットダウンを行う",
- "6c03d733": "スタート パネルまたはドック メニューの電源メニューで再起動またはシャットダウンを選ぶとき、確認の手順を省略します"
+ "6c03d733": "スタート パネルまたはドック メニューの電源メニューで再起動またはシャットダウンを選ぶとき、確認の手順を省略します",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

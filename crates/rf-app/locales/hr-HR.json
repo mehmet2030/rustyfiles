@@ -3453,5 +3453,11 @@
  "887f90a3": "Prečac prisilno zaustavlja prvi izmjenjivi USB pogon; ako je pogon već zaustavljen, ponovno ga povezuje. Prisilno zaustavljanje treba pomoćnika administratora",
  "bf8e9214": "Odaberite prečac",
  "c161746a": "Ponovo pokreni i isključi bez pitanja",
- "6c03d733": "Preskoči korak potvrde pri odabiru Ponovo pokreni ili Isključi u izborniku napajanja na ploči Starta ili izborniku docka"
+ "6c03d733": "Preskoči korak potvrde pri odabiru Ponovo pokreni ili Isključi u izborniku napajanja na ploči Starta ili izborniku docka",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

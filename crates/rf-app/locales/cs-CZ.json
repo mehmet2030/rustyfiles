@@ -3453,5 +3453,11 @@
  "887f90a3": "Zkratka vynuceně zastaví první vyjímatelný USB disk; pokud je disk zastavený, znovu ho připojí. Vynucené zastavení vyžaduje pomocníka správce",
  "bf8e9214": "Vyberte zkratku",
  "c161746a": "Restartovat a vypnout bez předchozího dotazu",
- "6c03d733": "Přeskočit potvrzovací krok při volbě Restartovat nebo Vypnout v nabídce napájení v panelu Start nebo v nabídce doku"
+ "6c03d733": "Přeskočit potvrzovací krok při volbě Restartovat nebo Vypnout v nabídce napájení v panelu Start nebo v nabídce doku",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

@@ -3453,5 +3453,11 @@
  "887f90a3": "Genvägen tvingar det första flyttbara USB-minnet att stoppa; om en enhet redan är stoppad ansluts den igen i stället. Tvingat stopp kräver administratörshjälpen",
  "bf8e9214": "Välj en genväg",
  "c161746a": "Starta om och stäng av utan att fråga först",
- "6c03d733": "Hoppa över bekräftelsen när du väljer Starta om eller Stäng av i strömmenyn i Start-panelen eller docksmenyn"
+ "6c03d733": "Hoppa över bekräftelsen när du väljer Starta om eller Stäng av i strömmenyn i Start-panelen eller docksmenyn",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

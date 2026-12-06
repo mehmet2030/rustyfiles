@@ -3453,5 +3453,11 @@
  "887f90a3": "该快捷键会强制停止第一个可移动 USB 驱动器;如果驱动器已停止,则改为重新连接它。强制停止需要管理员辅助程序",
  "bf8e9214": "选择快捷键",
  "c161746a": "不再询问即可重启和关机",
- "6c03d733": "在开始面板或程序坞菜单的电源菜单中选择“重启”或“关机”时,跳过确认步骤"
+ "6c03d733": "在开始面板或程序坞菜单的电源菜单中选择“重启”或“关机”时,跳过确认步骤",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

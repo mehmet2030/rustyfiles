@@ -3453,5 +3453,11 @@
  "887f90a3": "La drecera atura per força la primera unitat USB extraïble; si una unitat està aturada, la torna a connectar. Aturar per força necessita l'assistent d'administrador",
  "bf8e9214": "Trieu una drecera",
  "c161746a": "Reinicia i apaga sense preguntar abans",
- "6c03d733": "Omet el pas de confirmació en triar Reinicia o Apaga al menú d'energia del panell Inici o del menú del Dock"
+ "6c03d733": "Omet el pas de confirmació en triar Reinicia o Apaga al menú d'energia del panell Inici o del menú del Dock",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

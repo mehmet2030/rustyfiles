@@ -3453,5 +3453,11 @@
  "887f90a3": "Comanda oprește forțat prima unitate USB amovibilă; dacă o unitate este oprită, o reconectează. Oprirea forțată necesită ajutorul de administrator",
  "bf8e9214": "Alegeți o comandă rapidă",
  "c161746a": "Repornește și oprește fără să întrebi mai întâi",
- "6c03d733": "Sare peste pasul de confirmare la alegerea Repornire sau Oprire din meniul de alimentare al panoului Start sau al meniului Dock"
+ "6c03d733": "Sare peste pasul de confirmare la alegerea Repornire sau Oprire din meniul de alimentare al panoului Start sau al meniului Dock",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

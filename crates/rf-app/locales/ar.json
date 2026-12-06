@@ -3453,5 +3453,11 @@
  "887f90a3": "يوقف الاختصار بالقوة أول محرك USB قابل للإزالة؛ وإن كان متوقفاً يعيد توصيله بدلاً من ذلك. يحتاج الإيقاف القسري إلى مساعد المسؤول",
  "bf8e9214": "اختر اختصاراً",
  "c161746a": "إعادة التشغيل والإيقاف دون السؤال أولاً",
- "6c03d733": "تخطَّ خطوة التأكيد عند اختيار إعادة التشغيل أو الإيقاف من قائمة الطاقة في لوحة ابدأ أو قائمة Dock"
+ "6c03d733": "تخطَّ خطوة التأكيد عند اختيار إعادة التشغيل أو الإيقاف من قائمة الطاقة في لوحة ابدأ أو قائمة Dock",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }

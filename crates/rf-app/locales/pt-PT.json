@@ -3453,5 +3453,11 @@
  "887f90a3": "O atalho força a paragem da primeira unidade USB removível; se uma unidade estiver parada, volta a ligá-la. Forçar a paragem precisa do auxiliar de administrador",
  "bf8e9214": "Escolher um atalho",
  "c161746a": "Reiniciar e encerrar sem perguntar primeiro",
- "6c03d733": "Ignorar a confirmação ao escolher Reiniciar ou Encerrar no menu de energia do painel Iniciar ou do menu do Dock"
+ "6c03d733": "Ignorar a confirmação ao escolher Reiniciar ou Encerrar no menu de energia do painel Iniciar ou do menu do Dock",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects"
 }
