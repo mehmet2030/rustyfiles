@@ -82,11 +82,7 @@ fn page_title(page: Page, name: &str) -> String {
 }
 
 /// The quiet pill next to an experimental page's name in the page list (the same for every such page).
-<<<<<<< HEAD
 pub(crate) fn experimental_pill(p: &Palette) -> Div {
-    div().flex_shrink_0().whitespace_nowrap().px(px(6.)).py(px(1.)).rounded_full().border_1().border_color(p.border).text_size(px(10.)).text_color(p.text_secondary).child(t!("Deneysel"))
-=======
-fn experimental_pill(p: &Palette) -> Div {
     let label = t!("Deneysel");
     div()
         .flex_shrink_0()
@@ -100,7 +96,6 @@ fn experimental_pill(p: &Palette) -> Div {
         .text_color(p.text_secondary)
         .when(crate::rtl::has_rtl(label), |d| d.text_right())
         .child(crate::rtl::display_text(label))
->>>>>>> 72083732 (Menus, drop-downs and Settings furniture read right to left in Persian)
 }
 
 /// Which page is shown and which expanders are open (kept while the app runs).
@@ -1302,15 +1297,10 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     // reports the row's place on every paint instead. The page is only built for the active tab; the workspace names the one pane that
     // owns the lens and takes the lens out when no pane does.
     let lens = lens_owner && crate::glass::shown(crate::look::window::hwnd_of(window));
-<<<<<<< HEAD
     // (a category with no sub-page ready yet is not listed: the pages are moved into their places one by one)
     for (i, (cat, icon, label)) in nav::CATS.iter().copied().filter(|c| !nav::subs(c.0).is_empty()).enumerate() {
         let on = cat == at.cat;
-=======
-    for (i, (pg, icon, label)) in PAGES.iter().copied().enumerate() {
-        let on = pg == page;
         let nav_label = crate::i18n::t(label);
->>>>>>> 72083732 (Menus, drop-downs and Settings furniture read right to left in Persian)
         nav = nav.child(
             h_flex()
                 .id(("set-nav", i))
@@ -1339,9 +1329,6 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                             .min_w_0()
                             .gap_2()
                             .items_center()
-<<<<<<< HEAD
-                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::i18n::t(label))),
-=======
                             .child(
                                 div()
                                     .min_w_0()
@@ -1350,9 +1337,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                     .text_ellipsis()
                                     .when(crate::rtl::has_rtl(nav_label), |d| d.text_right())
                                     .child(crate::rtl::display_text(nav_label)),
-                            )
-                            .when(experimental(pg), |d| d.child(experimental_pill(p))),
->>>>>>> 72083732 (Menus, drop-downs and Settings furniture read right to left in Persian)
+                            ),
                     )
                 })
                 .on_click({
@@ -1444,10 +1429,6 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                     .flex_1()
                                     .min_w_0()
                                     .gap_0p5()
-<<<<<<< HEAD
-                                    .child(div().min_w_0().whitespace_normal().text_sm().child(f.title))
-                                    .children(f.desc.map(|d| div().min_w_0().whitespace_normal().text_xs().text_color(p.text_secondary).child(d))),
-=======
                                     .child(row_text(&f.title, false, p))
                                     .children(f.desc.map(|d| row_text(&d, true, p))),
                             )
@@ -1458,7 +1439,6 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                     .text_color(p.text_secondary)
                                     .when(crate::rtl::has_rtl(&page_label), |d| d.text_right())
                                     .child(crate::rtl::display_text(&page_label)),
->>>>>>> 72083732 (Menus, drop-downs and Settings furniture read right to left in Persian)
                             )
                             .child(Icon::new(L::ChevronRight).size(px(14.)).flex_shrink_0().text_color(p.text_secondary)),
                     )
@@ -1509,10 +1489,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                             .pt_5()
                             .pb_8()
                             .gap_2()
-<<<<<<< HEAD
                             .children(path)
-                            .child(div().pb_2().text_xl().font_weight(FontWeight::SEMIBOLD).child(title))
-=======
                             .child(
                                 div()
                                     .pb_2()
@@ -1521,7 +1498,6 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                     .when(crate::rtl::has_rtl(&title), |d| d.text_right())
                                     .child(title),
                             )
->>>>>>> 72083732 (Menus, drop-downs and Settings furniture read right to left in Persian)
                             .children(body),
                     ),
                 )
@@ -2108,22 +2084,6 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
         card(
             p,
-            L::Languages,
-            t!("Çeviri kapsamı"),
-            Some(t!("Yalnızca Farsça için geçerlidir: tam çeviri her şeyi çevirir, ayarlar ve menüler yalnız ayarları ve menüleri çevirir.")),
-            dropdown(
-                "translation-scope",
-                p,
-                s.translation_scope,
-                vec![
-                    (crate::i18n::TranslationScope::SettingsAndMenus, t!("Yalnızca ayarlar ve menüler").into()),
-                    (crate::i18n::TranslationScope::Full, t!("Tam çeviri").into()),
-                ],
-                |s, v| s.translation_scope = v,
-            ),
-        ),
-        card(
-            p,
             L::CalendarClock,
             t!("Tarih biçimi"),
             Some(t!("Uygulama: yakın zamanlar \"5 dakika önce\", eskileri Windows'un biçiminde; Sistem: her zaman Windows'un tarih ve saat biçimi; Evrensel: 2026-11-05 13:45")),
@@ -2140,6 +2100,34 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             ),
         ),
     ];
+    // (the translation scope only matters for Persian: it is the only language with a partial
+    // translation, so the card is only there when Persian is picked)
+    if s.language.code() == "fa-IR" {
+        let description = if s.translation_scope == crate::i18n::TranslationScope::Full {
+            t!("GPUI henüz RTL'yi bütünüyle desteklemiyor; bazı Farsça metinler ters veya yanlış hizalanmış görünebilir.")
+        } else {
+            t!("Bu modda ayarlar ve menüler Farsça, uygulamanın geri kalanı İngilizce kalır.")
+        };
+        v.insert(
+            1,
+            card(
+                p,
+                L::Languages,
+                t!("Çeviri kapsamı"),
+                Some(description),
+                dropdown(
+                    "translation-scope",
+                    p,
+                    s.translation_scope,
+                    vec![
+                        (crate::i18n::TranslationScope::SettingsAndMenus, t!("Yalnızca ayarlar ve menüler").into()),
+                        (crate::i18n::TranslationScope::Full, t!("Tam çeviri").into()),
+                    ],
+                    |s, v| s.translation_scope = v,
+                ),
+            ),
+        );
+    }
     let startup_dd = dropdown(
         "startup",
         p,

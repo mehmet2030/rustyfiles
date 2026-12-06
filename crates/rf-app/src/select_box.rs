@@ -522,7 +522,6 @@ impl Render for SelectView {
                 .gap_2()
                 .items_center()
                 .text_sm()
-<<<<<<< HEAD
                 .when(!disabled, |d| {
                     d.on_hover(cx.listener(move |this, on: &bool, _, cx| {
                         if *on && this.hl != pos {
@@ -532,25 +531,16 @@ impl Render for SelectView {
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| this.pick(pos, cx)))
                 });
-=======
-                .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                    if *on && this.hl != pos {
-                        this.hl = pos;
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| this.pick(pos, cx)));
             let label_rtl = crate::rtl::has_rtl(&c.label);
->>>>>>> 72083732 (Menus, drop-downs and Settings furniture read right to left in Persian)
             let label = div()
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
-<<<<<<< HEAD
                 .when(disabled, |d| d.text_color(p.text_tertiary))
-                .child(c.label.clone());
+                .when(label_rtl, |d| d.text_right())
+                .child(crate::rtl::display_text(&c.label));
             // a featured row: its own typeface, the accent colour, and a mark after the name
             let label = match &c.featured {
                 Some(face) if !disabled => h_flex()
@@ -572,10 +562,7 @@ impl Render for SelectView {
                     .into_any_element(),
                 _ => label.into_any_element(),
             };
-=======
-                .when(label_rtl, |d| d.text_right())
-                .child(crate::rtl::display_text(&c.label));
->>>>>>> 72083732 (Menus, drop-downs and Settings furniture read right to left in Persian)
+
             list = list.child(if liquid {
                 // the tick at the leading edge, the others make room for it; no fill of its own: the capsule behind is the highlight
                 row.px_3()
