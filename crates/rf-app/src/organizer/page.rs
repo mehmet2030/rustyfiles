@@ -45,7 +45,16 @@ fn problem_card(p: &Palette, problem: &Problem, blocked: bool) -> AnyElement {
                 .gap_4()
                 .items_center()
                 .child(Icon::new(L::TriangleAlert).size(px(18.)).flex_shrink_0().text_color(p.danger))
-                .child(div().flex_1().min_w_0().text_sm().child(text))
+                // (right to left: a Persian text wraps inside its card, second line from the right; issue 769)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .whitespace_normal()
+                        .when(crate::i18n::active().is_rtl(), |d| d.text_align(TextAlign::Right))
+                        .child(crate::rtl::display_text(&text)),
+                )
                 .when(!blocked, |d| d.child(button("org-problem-ok", p, t!("Tamam"), |_, cx| super::dismiss_problem(cx)))),
         )
         .into_any_element()
@@ -74,10 +83,19 @@ fn rule_card(p: &Palette, r: &Rule, first: bool, last: bool, refusal: Option<&'s
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).when(!on, |d| d.text_color(p.text_tertiary)).child(r.name.clone()))
+                                // (right to left: a Persian name keeps its direction; issue 769)
+                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).when(!on, |d| d.text_color(p.text_tertiary)).child(crate::rtl::display_text(&r.name)))
                                 .when(r.auto, |d| d.child(div().px_1p5().rounded(px(4.)).border_1().border_color(p.accent).text_xs().text_color(p.accent).child(t!("otomatik")))),
                         )
-                        .child(div().text_xs().text_color(p.text_secondary).child(words))
+                        // (right to left: a Persian summary wraps inside its card, second line from the right; issue 769)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .whitespace_normal()
+                                .when(crate::i18n::active().is_rtl(), |d| d.text_align(TextAlign::Right))
+                                .child(crate::rtl::display_text(&words)),
+                        )
                         .child(
                             div()
                                 .text_xs()
@@ -87,7 +105,15 @@ fn rule_card(p: &Palette, r: &Rule, first: bool, last: bool, refusal: Option<&'s
                                 .whitespace_nowrap()
                                 .child(format!("{}: {}{}", t!("Klasör"), r.folder.display(), if r.subfolders { format!(" · {}", t!("alt klasörler dahil")) } else { String::new() })),
                         )
-                        .children(refusal.map(|why| div().text_xs().text_color(p.danger).child(crate::i18n::td(why)))),
+                        .children(refusal.map(|why| {
+                            // (right to left: a Persian reason wraps inside its card, second line from the right; issue 769)
+                            div()
+                                .text_xs()
+                                .text_color(p.danger)
+                                .whitespace_normal()
+                                .when(crate::i18n::active().is_rtl(), |d| d.text_align(TextAlign::Right))
+                                .child(crate::rtl::display_text(&crate::i18n::td(why)))
+                        })),
                 )
                 .child(switch(("org-en", id as usize), p, on, move |_, cx| {
                     super::update(cx, |f| {
@@ -178,7 +204,10 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                         .pl(px(50.))
                         .text_xs()
                         .text_color(p.text_secondary)
-                        .child(t!("Örnek: İndirilenler klasöründeki resimler Resimler\\{year}\\{month} klasörüne gitsin.")),
+                        // (right to left: a Persian example wraps inside its card, second line from the right; issue 769)
+                        .whitespace_normal()
+                        .when(crate::i18n::active().is_rtl(), |d| d.text_align(TextAlign::Right))
+                        .child(crate::rtl::display_text(t!("Örnek: İndirilenler klasöründeki resimler Resimler\\{year}\\{month} klasörüne gitsin."))),
                 )
                 .into_any_element(),
         );

@@ -508,8 +508,17 @@ pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<
                         .flex_1()
                         .min_w_0()
                         .gap_0p5()
-                        .child(div().text_sm().child(title))
-                        .children(desc.map(|d| div().text_xs().text_color(p.text_secondary).child(d))),
+                        // (right to left: a Persian text wraps inside its card, second line from the
+                        // right; the isolate keeps the paragraph's direction, issue 769)
+                        .child(div().text_sm().child(crate::rtl::display_text(&title)))
+                        .children(desc.map(|d| {
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .whitespace_normal()
+                                .when(crate::i18n::active().is_rtl(), |x| x.text_align(TextAlign::Right))
+                                .child(crate::rtl::display_text(&d))
+                        })),
                 ),
         )
         .children(control.map(beside));
@@ -692,8 +701,16 @@ fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElement) -> Any
             v_flex()
                 .flex_1()
                 .min_w(px(WORDS_MIN))
-                .child(div().text_sm().child(title.to_string()))
-                .children(desc.map(|d| div().text_xs().text_color(p.text_secondary).child(d.to_string()))),
+                // (right to left: a Persian text wraps inside its row, second line from the right; issue 769)
+                .child(div().text_sm().child(crate::rtl::display_text(title)))
+                .children(desc.map(|d| {
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .whitespace_normal()
+                        .when(crate::i18n::active().is_rtl(), |x| x.text_align(TextAlign::Right))
+                        .child(crate::rtl::display_text(d))
+                })),
         )
         .child(beside(control));
     found_mark(title, p, row).into_any_element()
@@ -717,8 +734,16 @@ fn sub_icon(p: &Palette, icon: L, title: &str, desc: Option<&str>, control: AnyE
             v_flex()
                 .flex_1()
                 .min_w(px(WORDS_MIN))
-                .child(div().text_sm().child(title.to_string()))
-                .children(desc.map(|d| div().text_xs().text_color(p.text_secondary).child(d.to_string()))),
+                // (right to left: a Persian text wraps inside its row, second line from the right; issue 769)
+                .child(div().text_sm().child(crate::rtl::display_text(title)))
+                .children(desc.map(|d| {
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .whitespace_normal()
+                        .when(crate::i18n::active().is_rtl(), |x| x.text_align(TextAlign::Right))
+                        .child(crate::rtl::display_text(d))
+                })),
         )
         .child(beside(control));
     found_mark(title, p, row).into_any_element()
@@ -761,7 +786,8 @@ fn toolbar_icon_of(key: &str) -> L {
 }
 
 pub(crate) fn section(p: &Palette, title: &str) -> AnyElement {
-    div().pt_5().pb_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title.to_string()).into_any_element()
+    // (right to left: the isolate keeps a Persian title's direction; issue 769)
+    div().pt_5().pb_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(crate::rtl::display_text(title)).into_any_element()
 }
 
 fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&str>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
