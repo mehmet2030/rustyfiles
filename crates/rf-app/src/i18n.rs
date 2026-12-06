@@ -595,8 +595,9 @@ mod tests {
         let Some(i) = LOCALES.iter().position(|l| l.0 == "fa-IR") else { return };
         set(Lang::Other(i as u16));
         set_scope(TranslationScope::SettingsAndMenus);
-        // a Settings text renders in Persian
-        assert_eq!(t("Dil"), "زبان");
+        // a Settings text renders in Persian (the table holds the display form,
+        // wrapped in isolates so a wrapped line starts from the right)
+        assert_eq!(t("Dil"), crate::rtl::display_text("زبان"));
         // a file-list text falls back to English ("Bu klasör boş" is the empty-folder
         // message: it is not among the Settings + menu ids, and "Yeni klasör" would
         // not do here, it is the file menu's New folder)
@@ -604,7 +605,7 @@ mod tests {
         assert_eq!(t("Bu klasör boş"), "This folder is empty");
         // full scope renders the file-list text in Persian
         set_scope(TranslationScope::Full);
-        assert_eq!(t("Bu klasör boş"), "این پوشه خالی است");
+        assert_eq!(t("Bu klasör boş"), crate::rtl::display_text("این پوشه خالی است"));
         set(Lang::Tr);
         set_scope(TranslationScope::SettingsAndMenus);
     }
