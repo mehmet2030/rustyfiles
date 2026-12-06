@@ -3555,5 +3555,11 @@ pub const EN: &[(&str, &str)] = &[
     // Restart and shut down without asking first (issue 3196)
     ("Yeniden başlat ve kapat sormadan çalışsın", "Restart and shut down without asking first"),
     ("Başlat panelinin ya da Dock menüsünün güç menüsünde Yeniden başlat ya da Kapat seçilince onay adımı atlanır", "Skip the confirmation step when choosing Restart or Shut down in the power menu of the Start panel or Dock menu"),
+    ("Çeviri kapsamı", "Translation scope"),
+    ("Yalnızca Farsça için geçerlidir: tam çeviri her şeyi çevirir, ayarlar ve menüler yalnız ayarları ve menüleri çevirir.", "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus."),
+    ("Yalnızca ayarlar ve menüler", "Settings and menus only"),
+    ("Tam çeviri", "Full translation"),
+    ("Downloads", "Downloads"),
+    ("Projects", "Projects"),
 ];
 

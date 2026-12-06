@@ -20977,5 +20977,41 @@
   "key": "Başlat panelinin ya da Dock menüsünün güç menüsünde Yeniden başlat ya da Kapat seçilince onay adımı atlanır",
   "tr": "Başlat panelinin ya da Dock menüsünün güç menüsünde Yeniden başlat ya da Kapat seçilince onay adımı atlanır",
   "en": "Skip the confirmation step when choosing Restart or Shut down in the power menu of the Start panel or Dock menu"
+ },
+ {
+  "id": "a719b3fa",
+  "key": "Çeviri kapsamı",
+  "tr": "Çeviri kapsamı",
+  "en": "Translation scope"
+ },
+ {
+  "id": "13a5cc5e",
+  "key": "Yalnızca Farsça için geçerlidir: tam çeviri her şeyi çevirir, ayarlar ve menüler yalnız ayarları ve menüleri çevirir.",
+  "tr": "Yalnızca Farsça için geçerlidir: tam çeviri her şeyi çevirir, ayarlar ve menüler yalnız ayarları ve menüleri çevirir.",
+  "en": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus."
+ },
+ {
+  "id": "fc9c9875",
+  "key": "Yalnızca ayarlar ve menüler",
+  "tr": "Yalnızca ayarlar ve menüler",
+  "en": "Settings and menus only"
+ },
+ {
+  "id": "f3bf0570",
+  "key": "Tam çeviri",
+  "tr": "Tam çeviri",
+  "en": "Full translation"
+ },
+ {
+  "id": "539307de",
+  "key": "Downloads",
+  "tr": "Downloads",
+  "en": "Downloads"
+ },
+ {
+  "id": "64fda4d7",
+  "key": "Projects",
+  "tr": "Projects",
+  "en": "Projects"
  }
 ]
