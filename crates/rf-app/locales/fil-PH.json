@@ -2739,5 +2739,15 @@
  "ccae2600": "Ang laki ng bawat item sa ilalim nito; ng folder kapag alam ang laki",
  "b40390eb": "Ibalik ang huling binurang item",
  "2ed81140": "Alisan ng laman ang Recycle Bin",
- "fb33cf15": "Lumalabas kapag pinindot ang Shift habang nagra-right-click, o kapag naka-on ang \"Laging ipakita ang bawat command sa right-click menu\""
+ "fb33cf15": "Lumalabas kapag pinindot ang Shift habang nagra-right-click, o kapag naka-on ang \"Laging ipakita ang bawat command sa right-click menu\"",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "b561918a": "Network drives (SMB shares) chosen here are indexed: changes are watched and the index is re-scanned from time to time. Cloud folders (OneDrive and the like) are chosen here too. When no drive is chosen, local disks are indexed automatically.",
+ "c935867b": "Preparing…",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects",
+ "13d59b25": "HyperSearch",
+ "d00c5f5b": "Ferry"
 }

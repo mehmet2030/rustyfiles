@@ -2739,5 +2739,15 @@
  "ccae2600": "हर आइटम का आकार उसके नीचे; फ़ोल्डर का तब जब आकार पता हो",
  "b40390eb": "आख़िरी हटाया गया आइटम वापस लाएँ",
  "2ed81140": "रीसायकल बिन खाली करें",
- "fb33cf15": "राइट-क्लिक करते समय Shift दबाए रखने पर, या \"राइट-क्लिक मेनू में हमेशा हर कमांड दिखाएँ\" चालू होने पर आता है"
+ "fb33cf15": "राइट-क्लिक करते समय Shift दबाए रखने पर, या \"राइट-क्लिक मेनू में हमेशा हर कमांड दिखाएँ\" चालू होने पर आता है",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "b561918a": "Network drives (SMB shares) chosen here are indexed: changes are watched and the index is re-scanned from time to time. Cloud folders (OneDrive and the like) are chosen here too. When no drive is chosen, local disks are indexed automatically.",
+ "c935867b": "Preparing…",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects",
+ "13d59b25": "HyperSearch",
+ "d00c5f5b": "Ferry"
 }

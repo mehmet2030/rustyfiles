@@ -2739,5 +2739,15 @@
  "ccae2600": "Ukuran setiap item di bawahnya; ukuran folder bila diketahui",
  "b40390eb": "Pulihkan item terakhir yang dihapus",
  "2ed81140": "Kosongkan Recycle Bin",
- "fb33cf15": "Muncul saat Shift ditahan sambil klik kanan, atau saat \"Selalu tampilkan semua perintah di menu klik kanan\" aktif"
+ "fb33cf15": "Muncul saat Shift ditahan sambil klik kanan, atau saat \"Selalu tampilkan semua perintah di menu klik kanan\" aktif",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "b561918a": "Network drives (SMB shares) chosen here are indexed: changes are watched and the index is re-scanned from time to time. Cloud folders (OneDrive and the like) are chosen here too. When no drive is chosen, local disks are indexed automatically.",
+ "c935867b": "Preparing…",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects",
+ "13d59b25": "HyperSearch",
+ "d00c5f5b": "Ferry"
 }

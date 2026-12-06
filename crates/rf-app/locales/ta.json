@@ -2739,5 +2739,15 @@
  "ccae2600": "ஒவ்வொரு உருப்படியின் அளவும் அதன் கீழே; கோப்புறையினுடையது அளவு தெரிந்தால்",
  "b40390eb": "கடைசியாக நீக்கியதை மீட்டெடு",
  "2ed81140": "மறுசுழற்சித் தொட்டியைக் காலியாக்கு",
- "fb33cf15": "வலது கிளிக் செய்யும்போது Shift-ஐ அழுத்திப் பிடித்தால், அல்லது \"வலது கிளிக் மெனுவில் எப்போதும் எல்லா கட்டளைகளையும் காட்டு\" இயக்கத்தில் இருந்தால் வரும்"
+ "fb33cf15": "வலது கிளிக் செய்யும்போது Shift-ஐ அழுத்திப் பிடித்தால், அல்லது \"வலது கிளிக் மெனுவில் எப்போதும் எல்லா கட்டளைகளையும் காட்டு\" இயக்கத்தில் இருந்தால் வரும்",
+ "a719b3fa": "Translation scope",
+ "13a5cc5e": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus.",
+ "fc9c9875": "Settings and menus only",
+ "f3bf0570": "Full translation",
+ "b561918a": "Network drives (SMB shares) chosen here are indexed: changes are watched and the index is re-scanned from time to time. Cloud folders (OneDrive and the like) are chosen here too. When no drive is chosen, local disks are indexed automatically.",
+ "c935867b": "Preparing…",
+ "539307de": "Downloads",
+ "64fda4d7": "Projects",
+ "13d59b25": "HyperSearch",
+ "d00c5f5b": "Ferry"
 }
