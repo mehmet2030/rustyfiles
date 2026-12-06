@@ -700,6 +700,8 @@ pub struct Settings {
     pub theme: ThemePref,
     /// UI language (`system` follows the Windows UI language).
     pub language: Lang,
+    /// How much of a language with a partial translation is used (Persian for now).
+    pub translation_scope: crate::i18n::TranslationScope,
     pub default_view: DefaultView,
     /// The size a folder without a layout of its own opens at (Discussion 730): the row size of Details and List, and the tile size
     /// of the grid, as indexes of their size steps (0 the smallest, 4 the largest).
@@ -1477,6 +1479,7 @@ impl Default for Settings {
         Self {
             theme: ThemePref::System,
             language: Lang::System,
+            translation_scope: crate::i18n::TranslationScope::default(),
             default_view: DefaultView::Adaptive,
             default_row_size: 1,
             default_grid_size: 2,
@@ -2200,6 +2203,7 @@ impl Settings {
         rf_win::dock::preview::set_size(self.dock_preview_size.max(1) as f32 / 100.0);
         sync_name_index(self.name_index, &self.index_excluded, self.index_hard_drives, &self.index_drives, &self.index_clouds);
         crate::i18n::set(self.language);
+        crate::i18n::set_scope(self.translation_scope);
         crate::aliases::set(self.folder_aliases.clone());
         crate::quick_search::set_include_hidden(self.show_hidden);
         rf_win::openrules::set(self.open_rules.clone());

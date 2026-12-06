@@ -16589,5 +16589,65 @@
   "key": "Shift basılıyken sağ tıklayınca gelir, ya da \"Sağ tık menüsünde her zaman tüm komutlar\" açıkken",
   "tr": "Shift basılıyken sağ tıklayınca gelir, ya da \"Sağ tık menüsünde her zaman tüm komutlar\" açıkken",
   "en": "Comes with Shift held while right-clicking, or with \"Always show every command in the right-click menu\" on"
+ },
+ {
+  "id": "a719b3fa",
+  "key": "Çeviri kapsamı",
+  "tr": "Çeviri kapsamı",
+  "en": "Translation scope"
+ },
+ {
+  "id": "13a5cc5e",
+  "key": "Yalnızca Farsça için geçerlidir: tam çeviri her şeyi çevirir, ayarlar ve menüler yalnız ayarları ve menüleri çevirir.",
+  "tr": "Yalnızca Farsça için geçerlidir: tam çeviri her şeyi çevirir, ayarlar ve menüler yalnız ayarları ve menüleri çevirir.",
+  "en": "Only for Persian: full translation translates everything; settings and menus translates only the settings and menus."
+ },
+ {
+  "id": "fc9c9875",
+  "key": "Yalnızca ayarlar ve menüler",
+  "tr": "Yalnızca ayarlar ve menüler",
+  "en": "Settings and menus only"
+ },
+ {
+  "id": "f3bf0570",
+  "key": "Tam çeviri",
+  "tr": "Tam çeviri",
+  "en": "Full translation"
+ },
+ {
+  "id": "b561918a",
+  "key": "Ağ sürücüleri (SMB paylaşımları) buradan seçilirse dizine alınır: değişiklikler izlenir ve dizin arada bir yeniden taranır. Bulut klasörleri (OneDrive ve benzeri) de buradan seçilir. Hiçbir sürücü seçilmemişse yerel diskler otomatik dizine alınır.",
+  "tr": "Ağ sürücüleri (SMB paylaşımları) buradan seçilirse dizine alınır: değişiklikler izlenir ve dizin arada bir yeniden taranır. Bulut klasörleri (OneDrive ve benzeri) de buradan seçilir. Hiçbir sürücü seçilmemişse yerel diskler otomatik dizine alınır.",
+  "en": "Network drives (SMB shares) chosen here are indexed: changes are watched and the index is re-scanned from time to time. Cloud folders (OneDrive and the like) are chosen here too. When no drive is chosen, local disks are indexed automatically."
+ },
+ {
+  "id": "c935867b",
+  "key": "Hazırlanıyor…",
+  "tr": "Hazırlanıyor…",
+  "en": "Preparing…"
+ },
+ {
+  "id": "539307de",
+  "key": "Downloads",
+  "tr": "Downloads",
+  "en": "Downloads"
+ },
+ {
+  "id": "64fda4d7",
+  "key": "Projects",
+  "tr": "Projects",
+  "en": "Projects"
+ },
+ {
+  "id": "13d59b25",
+  "key": "HyperSearch",
+  "tr": "HyperSearch",
+  "en": "HyperSearch"
+ },
+ {
+  "id": "d00c5f5b",
+  "key": "Ferry",
+  "tr": "Ferry",
+  "en": "Ferry"
  }
 ]

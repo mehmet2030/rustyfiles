@@ -1083,6 +1083,22 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
         card(
             p,
+            L::Languages,
+            t!("Çeviri kapsamı"),
+            Some(t!("Yalnızca Farsça için geçerlidir: tam çeviri her şeyi çevirir, ayarlar ve menüler yalnız ayarları ve menüleri çevirir.")),
+            dropdown(
+                "translation-scope",
+                p,
+                s.translation_scope,
+                vec![
+                    (crate::i18n::TranslationScope::SettingsAndMenus, t!("Yalnızca ayarlar ve menüler").into()),
+                    (crate::i18n::TranslationScope::Full, t!("Tam çeviri").into()),
+                ],
+                |s, v| s.translation_scope = v,
+            ),
+        ),
+        card(
+            p,
             L::CalendarClock,
             t!("Tarih biçimi"),
             Some(t!("Uygulama: yakın zamanlar \"5 dakika önce\", eskileri Windows'un biçiminde; Sistem: her zaman Windows'un tarih ve saat biçimi; Evrensel: 2026-11-05 13:45")),
