@@ -523,8 +523,13 @@ fn table(i: u16) -> Option<&'static HashMap<u32, &'static str>> {
             log::warn!("i18n: {} unreadable: {e}", LOCALES[i as usize].0);
             HashMap::new()
         });
+        // A right-to-left language's texts are wrapped in the right-to-left isolate (U+2067 ... U+2069)
+        // the way a right-to-left file name is (`rtl::display_text`): the toolkit then draws each text
+        // right to left, with its letters joined, whatever the direction of the text around it. A text
+        // whose first strong character is Latin ("git çalıştırılamadı" in Persian) stays as it is.
+        let rtl = RTL.contains(&LOCALES[i as usize].0);
         raw.into_iter()
-            .filter_map(|(k, v)| Some((u32::from_str_radix(&k, 16).ok()?, &*Box::leak(v.into_boxed_str()))))
+            .filter_map(|(k, v)| Some((u32::from_str_radix(&k, 16).ok()?, &*Box::leak(if rtl { crate::rtl::display_text(&v) } else { v }.into_boxed_str()))))
             .collect()
     }))
 }

@@ -15,6 +15,21 @@ pub fn display_text(text: &str) -> String {
     }
 }
 
+/// The words of a right-to-left text, each on its own with its isolate, for a row that reads from the right: the toolkit's line
+/// breaker lays a wrapped right-to-left run out wrongly (it measures every line from left to right, so the text runs past its box
+/// and the next line starts at the left), so the words of such a text are handed to the row instead. An empty list means the
+/// caller draws the text in one element, the way every other text is drawn: a text that is not right to left, or one word with no
+/// line to break.
+pub fn row_words(text: &str) -> Vec<String> {
+    let Some(body) = text.strip_prefix('\u{2067}').and_then(|t| t.strip_suffix('\u{2069}')) else {
+        return Vec::new();
+    };
+    if !body.contains(' ') {
+        return Vec::new();
+    }
+    body.split_whitespace().map(display_text).collect()
+}
+
 pub fn handle_key_down<T: 'static>(
     state: &Entity<InputState>,
     ev: &KeyDownEvent,
