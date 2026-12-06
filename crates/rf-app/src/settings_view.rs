@@ -885,6 +885,21 @@ pub(crate) fn beside(control: AnyElement) -> Div {
     h_flex().flex_shrink_0().max_w_full().ml_auto().child(control)
 }
 
+/// A settings row's text: one element for a left-to-right text, and for a right-to-left one a row of its own words, which reads
+/// from the right and breaks the lines itself — the toolkit misplaces a wrapped right-to-left run (see `rtl::row_words`).
+fn row_text(text: &str, desc: bool, p: &Palette) -> AnyElement {
+    let words = crate::rtl::row_words(text);
+    let style = |d: Div| if desc { d.text_xs().text_color(p.text_secondary) } else { d.text_sm() };
+    if words.is_empty() {
+        return style(div().min_w_0().whitespace_normal().child(text.to_string())).into_any_element();
+    }
+    let mut row = h_flex().w_full().flex_row_reverse().flex_wrap().gap_x_1();
+    for word in words {
+        row = row.child(style(div().child(word)));
+    }
+    row.into_any_element()
+}
+
 pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
     card_body_marked(p, icon, title, false, desc, control)
 }
@@ -919,9 +934,9 @@ pub(crate) fn card_body_marked(p: &Palette, icon: L, title: SharedString, experi
                                 .gap_2()
                                 .items_center()
                                 // (the title wraps inside the words' room: a long one, as the dock's ignored-apps row has, otherwise
-                                // stands on one line under the control and off the card, issue 3554; right to left: the isolate
-                                // keeps a Persian title's direction so it wraps inside its card, second line from the right, issue 769)
-                                .child(div().flex_1().min_w_0().whitespace_normal().text_sm().child(crate::rtl::display_text(&title)))
+                                // stands on one line under the control and off the card, issue 3554; right to left: a Persian
+                                // title is drawn as its own words from the right, issue 769)
+                                .child(div().flex_1().min_w_0().child(row_text(&title, false, p)))
                                 .when(experimental, |r| r.child(experimental_pill(p))),
                         )
                         .children(desc.map(|d| desc_view(p, &title, d))),
@@ -1107,9 +1122,7 @@ pub(crate) fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElem
             v_flex()
                 .flex_1()
                 .min_w(px(WORDS_MIN))
-                // (right to left: the isolate keeps a Persian title's direction so it wraps inside its row,
-                // second line from the right; issue 769)
-                .child(div().min_w_0().whitespace_normal().text_sm().child(crate::rtl::display_text(title)))
+                .child(row_text(title, false, p))
                 .children(desc.map(|d| desc_view(p, title, d.to_string().into()))),
         )
         .child(beside(control));
@@ -1134,9 +1147,7 @@ fn sub_icon(p: &Palette, icon: L, title: &str, desc: Option<&str>, control: AnyE
             v_flex()
                 .flex_1()
                 .min_w(px(WORDS_MIN))
-                // (right to left: the isolate keeps a Persian title's direction so it wraps inside its row,
-                // second line from the right; issue 769)
-                .child(div().min_w_0().whitespace_normal().text_sm().child(crate::rtl::display_text(title)))
+                .child(row_text(title, false, p))
                 .children(desc.map(|d| desc_view(p, title, d.to_string().into()))),
         )
         .child(beside(control));
