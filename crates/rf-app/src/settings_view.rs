@@ -6230,7 +6230,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 cx,
             );
         })),
-    );
+    ));
     v
 }
 
