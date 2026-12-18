@@ -38,6 +38,10 @@ fn small_button(id: impl Into<ElementId>, icon: L, tip: &'static str, p: &Palett
 /// What the dialog says when the extensions typed cannot be taken; `Ok` with the extensions otherwise. `ix`: the list being changed
 /// (`None`: a new one).
 pub(crate) fn exts_answer(rules: &[OpenRule], ix: Option<usize>, text: &str) -> Result<Vec<String>, String> {
+    crate::i18n::in_settings_scope(|| exts_answer_inner(rules, ix, text))
+}
+
+fn exts_answer_inner(rules: &[OpenRule], ix: Option<usize>, text: &str) -> Result<Vec<String>, String> {
     let exts = openrules::parse_exts(text).map_err(|bad| format!("{}: {bad}", t!("Bu bir uzantı değil")))?;
     if exts.is_empty() {
         return Err(t!("En az bir uzantı yazın.").to_string());
@@ -51,6 +55,10 @@ pub(crate) fn exts_answer(rules: &[OpenRule], ix: Option<usize>, text: &str) -> 
 
 /// Asks for the extensions of a list: a new one (`None`), or list `ix`'s.
 fn ask_exts(ix: Option<usize>, window: &mut Window, cx: &mut App) {
+    crate::i18n::in_settings_scope(|| ask_exts_inner(ix, window, cx))
+}
+
+fn ask_exts_inner(ix: Option<usize>, window: &mut Window, cx: &mut App) {
     let current = ix.and_then(|i| cx.global::<Settings>().open_rules.get(i).map(|r| r.exts.join(", "))).unwrap_or_default();
     crate::prompt::show(
         if ix.is_some() { t!("Uzantıları değiştir") } else { t!("Yeni dosya türü") },
@@ -89,6 +97,10 @@ fn add_program(ix: usize, path: String, cx: &mut App) {
 
 /// A program for list `ix`, chosen in a file dialog (off the UI thread; the list changes when the dialog answers).
 fn pick_program(ix: usize, cx: &mut App) {
+    crate::i18n::in_settings_scope(|| pick_program_inner(ix, cx))
+}
+
+fn pick_program_inner(ix: usize, cx: &mut App) {
     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
     let (title, programs, all) = (t!("Program seçin"), t!("Programlar"), t!("Tüm dosyalar"));
     rf_win::sta::run(move |owner| {
@@ -104,13 +116,18 @@ fn pick_program(ix: usize, cx: &mut App) {
 
 /// A program for list `ix`, typed or pasted as a path.
 fn ask_program_path(ix: usize, window: &mut Window, cx: &mut App) {
+    crate::i18n::in_settings_scope(|| ask_program_path_inner(ix, window, cx))
+}
+
+fn ask_program_path_inner(ix: usize, window: &mut Window, cx: &mut App) {
+    let path_needed = t!("Bir yol yazın.").to_string();
     crate::prompt::show(
         t!("Programın yolu"),
         Some(t!("Programın tam yolunu yazın ya da yapıştırın.").to_string()),
         Some((String::new(), r"C:\Program Files\Program\program.exe".to_string())),
         vec![
             crate::prompt::Button::new(t!("Ekle"), crate::prompt::Kind::Primary, move |text, _, cx| {
-                let path = openrules::clean_program(&text.unwrap_or_default()).ok_or_else(|| t!("Bir yol yazın.").to_string())?;
+                let path = openrules::clean_program(&text.unwrap_or_default()).ok_or_else(|| path_needed.clone())?;
                 add_program(ix, path, cx);
                 Ok(())
             }),
@@ -122,6 +139,10 @@ fn ask_program_path(ix: usize, window: &mut Window, cx: &mut App) {
 }
 
 fn delete_dialog(ix: usize, window: &mut Window, cx: &mut App) {
+    crate::i18n::in_settings_scope(|| delete_dialog_inner(ix, window, cx))
+}
+
+fn delete_dialog_inner(ix: usize, window: &mut Window, cx: &mut App) {
     crate::prompt::show(
         t!("Liste silinsin mi?"),
         Some(t!("Bu türdeki dosyalar yeniden Windows'un varsayılan programıyla açılır.").to_string()),

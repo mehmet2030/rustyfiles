@@ -909,7 +909,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         L::Pencil,
         t!("Cihaz adı"),
         Some(name.as_str()),
-        button("ferry-name", p, t!("Değiştir…"), move |window, cx| {
+        button("ferry-name", p, t!("Değiştir…"), move |window, cx| crate::i18n::in_settings_scope(|| {
             let ok = crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
                 let text = text.unwrap_or_default().trim().to_string();
                 settings::update(cx, |s| s.ferry_name = text);
@@ -924,7 +924,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 window,
                 cx,
             );
-        }),
+        })),
     ));
     let inbox = inbox_of(s).to_string_lossy().into_owned();
     let custom = !s.ferry_inbox.trim().is_empty();
@@ -936,7 +936,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         h_flex()
             .gap_2()
             .children(custom.then(|| button("ferry-inbox-reset", p, t!("Varsayılan"), |_, cx| settings::update(cx, |s| s.ferry_inbox.clear()))))
-            .child(button("ferry-inbox", p, t!("Değiştir…"), |_, cx| {
+            .child(button("ferry-inbox", p, t!("Değiştir…"), |_, cx| crate::i18n::in_settings_scope(|| {
                 let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
                 let title = t!("Gelen dosyaların klasörünü seçin");
                 rf_win::sta::run(move |owner| {
@@ -948,7 +948,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     }
                 })
                 .detach();
-            }))
+            })))
             .into_any_element(),
     ));
     let auto = s.ferry_auto_accept_trusted;

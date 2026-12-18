@@ -36,27 +36,51 @@ jobs:
           save-if: false
       - name: Release build
         run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
-      - name: Persian build note
+      - name: Collect the program files (as upstream release.yml does)
         shell: pwsh
         run: |
+          New-Item -ItemType Directory publish, launcher/x64 -Force | Out-Null
+          Copy-Item target/release/rustyfiles.exe, target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release/rustyfiles-elevated.exe, target/release/rustyfiles-launcher.exe, target/release/rustyfiles_dialog.dll, LICENSE publish
           @"
-          rustyfiles 1.3.2-fa.1 (portable, Windows x64)
+          rustyfiles 1.3.2-fa.2 (portable, Windows x64)
           Persian build: with the language set to Persian, only the twelve Settings sections
           (General, Appearance, Tabs, Files, Context menu, Keyboard and mouse, Search,
           Dock and shell, DirectLook, Add-ons, Advanced, About) are Persian;
           the rest of the app, menus included, stays English.
-          Keep all files together in one folder; run rustyfiles.exe.
-          "@ | Set-Content target/release/PERSIAN-BUILD.txt -Encoding utf8
+          Keep the whole folder together; run the rustyfiles.exe at its root.
+          Your settings live in the data folder beside it.
+          "@ | Set-Content publish/PERSIAN-BUILD.txt -Encoding utf8
+          # the launcher is not a program file: it takes the place of Velopack's stub at the root
+          Move-Item publish/rustyfiles-launcher.exe launcher/x64/
+      - name: Install vpk
+        run: dotnet tool install -g vpk --version 1.2.161
+      - name: Pack like upstream (Velopack portable)
+        shell: pwsh
+        run: |
+          vpk pack -u rustyfiles -v 1.3.2-fa.2 -p publish -e rustyfiles.exe --packTitle rustyfiles --packAuthors "Özer Güzel" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a" --signParallel 1 --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File ${{ github.workspace }}/scripts/vpk-sign.ps1 ${{ github.workspace }}/launcher/x64/rustyfiles-launcher.exe {{file}}"
+          if ($LASTEXITCODE -ne 0) { throw "vpk pack failed" }
+          Get-ChildItem Releases | Format-Table Name, Length
+      - name: Check the portable zip layout and launcher
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead("$PWD/Releases/rustyfiles-win-Portable.zip")
+          $names = @($zip.Entries | ForEach-Object { $_.FullName })
+          $names | ForEach-Object { Write-Host $_ }
+          foreach ($want in @('rustyfiles.exe', 'Update.exe', '.portable', 'current/rustyfiles.exe', 'current/directlook.exe', 'current/rustyfiles-shellguard.exe', 'current/rustyfiles-elevated.exe', 'current/rustyfiles_dialog.dll', 'current/LICENSE', 'current/PERSIAN-BUILD.txt')) {
+            if ($names -notcontains $want) { throw "the portable zip is missing $want" }
+          }
+          $entry = $zip.Entries | Where-Object { $_.FullName -eq 'rustyfiles.exe' }
+          $stream = $entry.Open()
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $rootHash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+          $stream.Close(); $zip.Dispose()
+          $launcherHash = (Get-FileHash launcher/x64/rustyfiles-launcher.exe -Algorithm SHA256).Hash
+          if ($rootHash -ne $launcherHash) { throw "the root rustyfiles.exe is not our launcher" }
+          Write-Host "root rustyfiles.exe is our launcher; layout is the upstream portable layout"
+          Copy-Item Releases/rustyfiles-win-Portable.zip rustyfiles-1.3.2-fa.2-portable.zip
       - uses: actions/upload-artifact@v4
         with:
           name: rustyfiles-fa-x64
-          path: |
-            target/release/rustyfiles.exe
-            target/release/directlook.exe
-            target/release/rustyfiles-shellguard.exe
-            target/release/rustyfiles-elevated.exe
-            target/release/rustyfiles-launcher.exe
-            target/release/rustyfiles_dialog.dll
-            target/release/PERSIAN-BUILD.txt
-            LICENSE
+          path: rustyfiles-1.3.2-fa.2-portable.zip
           if-no-files-found: error

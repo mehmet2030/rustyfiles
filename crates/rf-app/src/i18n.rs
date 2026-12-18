@@ -19,9 +19,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 include!(concat!(env!("OUT_DIR"), "/partial_translation_keys.rs"));
 
-/// The Settings + menu texts, by id: built at build time from the code (see build.rs),
-/// so a renamed or added text follows at once. In partial mode only these come from a
-/// language's table; the rest falls back to English.
+/// The Settings texts, by id: built at build time from the code (see build.rs),
+/// so a renamed or added text follows at once. In partial mode only these may come
+/// from a language's table, and only while Settings itself is being built (see
+/// [`in_settings_scope`]); everywhere else the same key falls back to English.
 static PARTIAL_TRANSLATION_IDS: LazyLock<std::collections::HashSet<u32>> = LazyLock::new(|| {
     PARTIAL_TRANSLATION_KEYS.iter().map(|key| key_id(key)).collect()
 });
@@ -309,6 +310,34 @@ fn scope() -> TranslationScope {
     TranslationScope::SettingsAndMenus
 }
 
+thread_local! {
+    /// How deeply the current thread is inside building Settings (its pages, search
+    /// results, and the dialogs and menus those pages open). A partial language's
+    /// texts are used only at a depth above zero: many keys are shared between a
+    /// Settings page and the rest of the app (the Context menu page lists each menu
+    /// command by the menu's own key; Home/Desktop/Pictures are named in Settings),
+    /// and a key-only gate made the context menu and sidebar Persian too.
+    static SETTINGS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` as part of building Settings, so a partial language's Settings texts
+/// are used inside it. Nesting is allowed; the depth is restored even on panic.
+pub(crate) fn in_settings_scope<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SETTINGS_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    SETTINGS_DEPTH.with(|d| d.set(d.get() + 1));
+    let _guard = Guard;
+    f()
+}
+
+fn rendering_settings() -> bool {
+    SETTINGS_DEPTH.with(|d| d.get() > 0)
+}
+
 /// The words of the relative times ("5 minutes ago") in the active language, for `rf-core` (which has no table of its own).
 ///
 /// "Just now" is the Start panel's own text. The three counted ones are templates ("{n} min ago", "vor {n} Min.", "3 分钟前"),
@@ -390,7 +419,9 @@ pub fn english_of(shown: &str) -> Option<&'static str> {
         for (&tr, &en) in EN.iter() {
             let local = match i {
                 None => tr,
-                Some(i) if !in_scope(tr) => en,
+                // (the shown text is the Settings one wherever this is asked from:
+                // the map must not depend on the rendering gate above)
+                Some(i) if !partial_key(tr) => en,
                 Some(i) => table(i).and_then(|t| t.get(&key_id(tr)).copied()).unwrap_or(en),
             };
             m.entry(local).or_insert(en);
@@ -405,12 +436,18 @@ pub fn key_id(key: &str) -> u32 {
     key.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
 }
 
-/// Whether `key` may come from the active language's table: in partial mode only
-/// the Settings + menu texts may, the rest falls back to English.
+/// Whether `key` is one of the Settings texts a partial language may use.
+fn partial_key(key: &str) -> bool {
+    PARTIAL_TRANSLATION_IDS.contains(&key_id(key))
+}
+
+/// Whether `key` may come from the active language's table here: in partial mode
+/// only a Settings text, and only while Settings is being built; the same key
+/// elsewhere (a menu, the sidebar) falls back to English.
 fn in_scope(key: &str) -> bool {
     scope() == TranslationScope::Full
         || !PARTIAL.contains(&active().code())
-        || PARTIAL_TRANSLATION_IDS.contains(&key_id(key))
+        || (rendering_settings() && partial_key(key))
 }
 
 /// Looks `key` up in the active non-Turkish language (None when missing).
@@ -607,9 +644,21 @@ mod tests {
         let Some(i) = LOCALES.iter().position(|l| l.0 == "fa-IR") else { return };
         set(Lang::Other(i as u16));
         set_scope(TranslationScope::SettingsAndMenus);
-        // a Settings text renders in Persian (the table holds the display form,
-        // wrapped in isolates so a wrapped line starts from the right)
-        assert_eq!(t("Dil"), crate::rtl::display_text("زبان"));
+        // a Settings text renders in Persian while Settings is being built (the table
+        // holds the display form, wrapped in isolates so a wrapped line starts from
+        // the right), and in English everywhere else
+        assert_eq!(t("Dil"), "Language");
+        in_settings_scope(|| assert_eq!(t("Dil"), crate::rtl::display_text("زبان")));
+        // a key shared by a Settings page and the context menu: Persian in the
+        // Context menu section's list, English in the menu itself
+        assert!(partial_key("Yeni sekmede aç"));
+        assert_eq!(t("Yeni sekmede aç"), "Open in new tab");
+        in_settings_scope(|| assert_eq!(t("Yeni sekmede aç"), crate::rtl::display_text("بازکردن در زبانه جدید")));
+        // the sidebar places named in Settings stay English in the sidebar
+        for (key, en) in [("Ana Sayfa", "Home"), ("Masaüstü", "Desktop"), ("Resimler", "Pictures")] {
+            assert!(partial_key(key), "{key}");
+            assert_eq!(t(key), en, "{key}");
+        }
         // a file-list text falls back to English ("Bu klasör boş" is the empty-folder message)
         assert!(!PARTIAL_TRANSLATION_IDS.contains(&key_id("Bu klasör boş")));
         assert_eq!(t("Bu klasör boş"), "This folder is empty");
@@ -619,6 +668,7 @@ mod tests {
         // a stored Full scope from an older version is ignored
         set_scope(TranslationScope::Full);
         assert_eq!(t("Bu klasör boş"), "This folder is empty");
+        in_settings_scope(|| assert_eq!(t("Bu klasör boş"), "This folder is empty"));
         set(Lang::Tr);
         set_scope(TranslationScope::SettingsAndMenus);
     }

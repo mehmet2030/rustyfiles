@@ -1479,7 +1479,7 @@ fn color_picker(p: &Palette, current: &str, set: fn(&mut Settings, String)) -> A
         .justify_end()
         .children(chosen.is_some().then(|| button("dock-text-color-default", p, t!("Varsayılan"), move |_, cx| settings::update(cx, move |s| set(s, String::new())))))
         .child(swatches)
-        .child(button("dock-text-color-own", p, t!("Kendi rengim…"), move |window, cx| {
+        .child(button("dock-text-color-own", p, t!("Kendi rengim…"), move |window, cx| crate::i18n::in_settings_scope(|| {
             crate::prompt::show(
                 t!("Dock'un yazı rengi"),
                 Some(t!("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.").to_string()),
@@ -1495,11 +1495,15 @@ fn color_picker(p: &Palette, current: &str, set: fn(&mut Settings, String)) -> A
                 window,
                 cx,
             );
-        }))
+        })))
         .into_any_element()
 }
 
 fn pick_start_icon(cx: &mut App, set: fn(&mut Settings, String)) {
+    crate::i18n::in_settings_scope(|| pick_start_icon_inner(cx, set))
+}
+
+fn pick_start_icon_inner(cx: &mut App, set: fn(&mut Settings, String)) {
     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
     let title = t!("Başlat düğmesi simgesi").to_string();
     let filter_label = t!("Simge dosyaları").to_string();
@@ -1535,7 +1539,7 @@ fn text_editor(
         .gap_2()
         .child(button(id, p, t!("Değiştir…"), {
             let current = current.clone();
-            move |window, cx| {
+            move |window, cx| crate::i18n::in_settings_scope(|| {
                 let ok = crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |text, _, cx| {
                     let text = text.unwrap_or_default().trim().to_string();
                     settings::update(cx, |s| set(s, text));
@@ -1548,7 +1552,7 @@ fn text_editor(
                 } else {
                     crate::prompt::show(title, message.clone(), input, buttons, window, cx);
                 }
-            }
+            })
         }))
         .children((!current.is_empty()).then(|| button(clear_id, p, t!("Temizle"), move |_, cx| settings::update(cx, |s| set(s, String::new())))))
         .into_any_element()

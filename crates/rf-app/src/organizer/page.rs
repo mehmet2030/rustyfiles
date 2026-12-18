@@ -142,6 +142,10 @@ fn rule_card(p: &Palette, r: &Rule, first: bool, last: bool, refusal: Option<&'s
 }
 
 fn delete_dialog(id: u32, window: &mut Window, cx: &mut App) {
+    crate::i18n::in_settings_scope(|| delete_dialog_inner(id, window, cx))
+}
+
+fn delete_dialog_inner(id: u32, window: &mut Window, cx: &mut App) {
     crate::prompt::show(
         t!("Kural silinsin mi?"),
         Some(t!("Kural kaldırılır. Daha önce düzenlenmiş dosyalara dokunulmaz.").to_string()),

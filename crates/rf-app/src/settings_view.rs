@@ -250,8 +250,19 @@ fn selectable(id: String, text: &str) -> AnyElement {
 /// or closes the rest. A setting a search result was picked for shows its description whole.
 fn desc_view(p: &Palette, title: &str, desc: SharedString) -> AnyElement {
     let text = div().text_xs().text_color(p.text_secondary);
+    // A right-to-left description is drawn as its words from the right (like a title):
+    // the selectable Markdown view lays the paragraph out left to right and a Persian
+    // sentence with a Latin name in it comes out with its fragments reordered.
+    let rtl = crate::rtl::has_rtl(&desc);
+    let whole = |p: &Palette, desc: &SharedString| -> AnyElement {
+        if rtl {
+            row_text(&crate::rtl::display_text(desc), true, p)
+        } else {
+            selectable(format!("desc-text-{title}"), desc)
+        }
+    };
     let Some(at) = desc_cut(&desc).filter(|_| !never_cut(title)) else {
-        return text.child(selectable(format!("desc-text-{title}"), &desc)).into_any_element();
+        return text.child(whole(p, &desc)).into_any_element();
     };
     // Whether it fits is known only after layout: measured there, for the next frame.
     let fits_key = (DESC_OWNER.with(|o| o.get()), title.to_string());
@@ -277,9 +288,30 @@ fn desc_view(p: &Palette, title: &str, desc: SharedString) -> AnyElement {
     .size_full();
     let found = FIND.with(|f| f.borrow().as_ref().is_some_and(|t| t.title == title));
     if found || DESC_FITS.with(|f| f.borrow().get(&fits_key).copied()).unwrap_or(false) {
-        return text.relative().child(probe).child(selectable(format!("desc-text-{title}"), &desc)).into_any_element();
+        return text.relative().child(probe).child(whole(p, &desc)).into_any_element();
     }
     let open = DESC_OPEN.with(|o| o.borrow().contains(title));
+    if rtl {
+        let shown = if open { desc.to_string() } else { desc_short(&desc, at) };
+        let toggle: SharedString = if open { t!("Daha az") } else { t!("Devamı") }.into();
+        let key = title.to_string();
+        return v_flex()
+            .gap_0p5()
+            .child(text.relative().child(probe).child(row_text(&crate::rtl::display_text(&shown), true, p)))
+            .child(
+                div()
+                    .id(SharedString::from(format!("desc-more-{title}")))
+                    .text_xs()
+                    .text_color(p.accent)
+                    .cursor_pointer()
+                    .child(crate::rtl::display_text(&toggle))
+                    .on_click(move |_, window, _| {
+                        desc_toggle(&key);
+                        window.refresh();
+                    }),
+            )
+            .into_any_element();
+    }
     let shown = if open {
         format!("{} [{}](less)", md_literal(&desc), md_literal(t!("Daha az")))
     } else {
@@ -738,7 +770,7 @@ pub(crate) fn dropdown_with_disabled<T: Copy + PartialEq + 'static>(
     set: fn(&mut Settings, T),
 ) -> AnyElement {
     let label = options.iter().find(|(v, _)| *v == current).map(|(_, l)| l.clone()).unwrap_or_default();
-    select_box(id, p, label, move |_| {
+    select_box(id, p, label, move |_| crate::i18n::in_settings_scope(|| {
         options
             .iter()
             .map(|(v, l)| {
@@ -752,7 +784,7 @@ pub(crate) fn dropdown_with_disabled<T: Copy + PartialEq + 'static>(
                 .disabled(disabled)
             })
             .collect()
-    })
+    }))
 }
 
 /// Picks a freedesktop pack from `%APPDATA%\rustyfiles\icon-themes`. Picking one switches the icon theme to it; "None" goes back
@@ -764,7 +796,7 @@ fn icon_pack_dropdown(p: &Palette) -> AnyElement {
     } else {
         current.clone().into()
     };
-    select_box("icon-theme-pack", p, label, move |_| {
+    select_box("icon-theme-pack", p, label, move |_| crate::i18n::in_settings_scope(|| {
         crate::icon_theme::refresh_packs();
         let none_label: SharedString = t!("Yerel (varsayılan)").into();
         let mut out = vec![Choice::new(none_label, current.is_empty(), |_, cx| {
@@ -784,7 +816,7 @@ fn icon_pack_dropdown(p: &Palette) -> AnyElement {
             }));
         }
         out
-    })
+    }))
 }
 
 /// Helper to open the themes folder using the OpenIconThemesFolder action.
@@ -811,7 +843,7 @@ fn icon_variant_dropdown(p: &Palette) -> Option<AnyElement> {
         .unwrap_or_else(|| current.clone())
         .into();
     let label: SharedString = format!("{}: {}", t!("Varyasyon"), selected_label).into();
-    Some(select_box("icon-theme-variant", p, label, move |_| {
+    Some(select_box("icon-theme-variant", p, label, move |_| crate::i18n::in_settings_scope(|| {
         crate::icon_theme::refresh_packs();
         variants
             .iter()
@@ -827,7 +859,7 @@ fn icon_variant_dropdown(p: &Palette) -> Option<AnyElement> {
                 })
             })
             .collect()
-    }))
+    })))
 }
 
 pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
@@ -1241,6 +1273,12 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
 
 /// `lens_owner`: this page owns the window's settings lens (see `FolderView::lens_owner`); only then is the selected entry glass.
 pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle) -> AnyElement {
+    // Persian (the partial language) is used only while Settings is being built:
+    // the same keys in the context menu, the sidebar and everywhere else stay English.
+    crate::i18n::in_settings_scope(|| render_page(p, window, cx, lens_owner, scroll))
+}
+
+fn render_page(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle) -> AnyElement {
     use gpui_kit::component::input::InputState;
     let at = ui(cx).at;
     let page = at.sub.and_then(old_page_of);
@@ -1591,6 +1629,10 @@ fn reset_all_card(p: &Palette) -> AnyElement {
 }
 
 fn confirm_reset(sub: Sub, window: &mut Window, cx: &mut App) {
+    crate::i18n::in_settings_scope(|| confirm_reset_inner(sub, window, cx))
+}
+
+fn confirm_reset_inner(sub: Sub, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Kind};
     let s = cx.global::<Settings>().clone();
     let changed = crate::settings_reset::changed_on(&s, sub);
@@ -1633,6 +1675,10 @@ fn confirm_reset(sub: Sub, window: &mut Window, cx: &mut App) {
 }
 
 fn confirm_reset_all(window: &mut Window, cx: &mut App) {
+    crate::i18n::in_settings_scope(|| confirm_reset_all_inner(window, cx))
+}
+
+fn confirm_reset_all_inner(window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Kind};
     let s = cx.global::<Settings>().clone();
     let count = crate::settings_reset::changed_all(&s).len();
@@ -1881,6 +1927,10 @@ fn shell_prompt_body(has_runtime: bool) -> String {
 
 /// The shell switch on, asked once more first (it changes what Windows starts at the next sign-in); `then` runs after a "yes".
 fn ask_shell_on(guard: std::path::PathBuf, window: &mut Window, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    crate::i18n::in_settings_scope(|| ask_shell_on_inner(guard, window, cx, then))
+}
+
+fn ask_shell_on_inner(guard: std::path::PathBuf, window: &mut Window, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
     let rx = crate::prompt::pick_rich(
         t!("rustyfiles Windows kabuğu olsun mu?"),
         shell_prompt_body(rf_win::shell_switch::has_shell_app_runtime()),
@@ -2056,12 +2106,12 @@ fn choose_run_mode(to: crate::run_mode::Mode, now: crate::run_mode::Facts, guard
         _ => apply(cx),
     }
     if plan.dock_kept_for_now {
-        crate::prompt::notice(
+        crate::i18n::in_settings_scope(|| crate::prompt::notice(
             t!("rustyfiles nasıl çalışsın"),
             t!("Bir sonraki oturum açışında Explorer geri gelir. O zamana kadar Dock açık kalır, çünkü şu an Explorer çalışmıyor ve Dock olmadan görev çubuğu olmazdı; sonra Dock ve kabuk sayfasından kapatabilirsiniz.").to_string(),
             window,
             cx,
-        );
+        ));
     }
 }
 
@@ -2799,7 +2849,7 @@ pub(crate) const ACCENT_CHOICES: [u32; 9] = [0x0078D4, 0x8764B8, 0xE3008C, 0xE81
 
 /// What the accent setting holds after the user wrote a colour of their own: the colour as it is kept, or what to tell them.
 pub(crate) fn accent_answer(text: &str) -> Result<String, String> {
-    rf_win::accent::parse_hex(text).map(rf_win::accent::to_hex).ok_or_else(|| t!("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.").to_string())
+    crate::i18n::in_settings_scope(|| rf_win::accent::parse_hex(text).map(rf_win::accent::to_hex).ok_or_else(|| t!("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.").to_string()))
 }
 
 /// The accent colour: Windows' own, one of a few, or any colour written as #RRGGBB.
@@ -2842,7 +2892,7 @@ fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
     row = row.child(swatches);
     let custom = current.is_some_and(|c| !ACCENT_CHOICES.contains(&c));
     let shown = s.accent_color.clone();
-    row = row.child(chip("accent-own", t!("Kendi rengim…"), custom, p).on_click(move |_, window, cx| {
+    row = row.child(chip("accent-own", t!("Kendi rengim…"), custom, p).on_click(move |_, window, cx| crate::i18n::in_settings_scope(|| {
         crate::prompt::show(
             t!("Vurgu rengi"),
             Some(t!("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.").to_string()),
@@ -2858,7 +2908,7 @@ fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
             window,
             cx,
         );
-    }));
+    })));
     card(
         p,
         L::Palette,
@@ -5418,7 +5468,7 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                         .rounded_full()
                         .bg(rgb(color))
                         .cursor_pointer()
-                        .on_click(move |ev: &ClickEvent, window, cx| {
+                        .on_click(move |ev: &ClickEvent, window, cx| crate::i18n::in_settings_scope(|| {
                             let items = TAG_COLORS
                                 .iter()
                                 .map(|(n, c)| {
@@ -5428,7 +5478,7 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                                 })
                                 .collect();
                             fluent_menu::show(Menu { quick: Vec::new(), items }, ev.position(), window, cx);
-                        }),
+                        })),
                 )
                 .child(div().flex_1().text_sm().child(crate::i18n::td(&name)))
                 .child(button(("tag-edit", id as usize), p, t!("Yeniden adlandır"), move |window, cx| {
@@ -5436,7 +5486,7 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                     // in the interface's language, and the box began with the Turkish one (issue 320)
                     tag_name_dialog(Some((id, crate::i18n::td(&rename_name))), window, cx)
                 }))
-                .child(button(("tag-del", id as usize), p, t!("Sil"), move |window, cx| {
+                .child(button(("tag-del", id as usize), p, t!("Sil"), move |window, cx| crate::i18n::in_settings_scope(|| {
                     crate::prompt::show(
                         t!("Etiket silinsin mi?"),
                         Some(t!("Etiket tüm öğelerden kaldırılır. Dosyalar silinmez.").to_string()),
@@ -5451,7 +5501,7 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                         window,
                         cx,
                     )
-                })),
+                }))),
         );
     }
     vec![
@@ -5481,7 +5531,12 @@ const TAG_COLORS: [(&str, u32); 8] = [
 ];
 
 fn tag_name_dialog(existing: Option<(u32, String)>, window: &mut Window, cx: &mut App) {
+    crate::i18n::in_settings_scope(|| tag_name_dialog_inner(existing, window, cx))
+}
+
+fn tag_name_dialog_inner(existing: Option<(u32, String)>, window: &mut Window, cx: &mut App) {
     let title = if existing.is_some() { t!("Etiketi yeniden adlandır") } else { t!("Yeni etiket") };
+    let name_needed = t!("Bir ad yazın").to_string();
     let initial = existing.as_ref().map(|e| e.1.clone()).unwrap_or_default();
     crate::prompt::show(
         title,
@@ -5491,7 +5546,7 @@ fn tag_name_dialog(existing: Option<(u32, String)>, window: &mut Window, cx: &mu
             crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |value, _, cx| {
                 let name = value.unwrap_or_default().trim().to_string();
                 if name.is_empty() {
-                    return Err(t!("Bir ad yazın").to_string());
+                    return Err(name_needed.clone());
                 }
                 match &existing {
                     // (left as it was: the tag keeps the name it has, which every language shows in its own word)
@@ -5799,14 +5854,20 @@ const WT_ARGUMENTS_EXAMPLE: &str = r#"-d {folder} ; split-pane -p "Command Promp
 
 /// What "Custom…" saves for the text typed; empty is the default profile.
 fn wt_arguments_answer(text: &str) -> Result<String, String> {
-    let text = text.trim();
-    if rf_win::shell::wt_folder_misplaced(&settings::argument_list(text)) {
-        return Err(t!("{folder} yalnızca çalıştırılacak programdan önce, -d ya da --startingDirectory değeri olarak kullanılabilir. O program klasör için . kullanabilir.").to_string());
-    }
-    Ok(text.to_string())
+    crate::i18n::in_settings_scope(|| {
+        let text = text.trim();
+        if rf_win::shell::wt_folder_misplaced(&settings::argument_list(text)) {
+            return Err(t!("{folder} yalnızca çalıştırılacak programdan önce, -d ya da --startingDirectory değeri olarak kullanılabilir. O program klasör için . kullanabilir.").to_string());
+        }
+        Ok(text.to_string())
+    })
 }
 
 fn wt_arguments_dialog(initial: String, window: &mut Window, cx: &mut App) {
+    crate::i18n::in_settings_scope(|| wt_arguments_dialog_inner(initial, window, cx))
+}
+
+fn wt_arguments_dialog_inner(initial: String, window: &mut Window, cx: &mut App) {
     crate::prompt::show(
         t!("Windows Terminal bağımsız değişkenleri"),
         Some(t!("{folder}, açılacak klasördür. Sekmeleri ve bölmeleri \";\" ile ayırın. Boş bırakırsanız varsayılan profil kullanılır.").to_string()),
@@ -5893,7 +5954,7 @@ fn menu_button(id: &'static str, p: &Palette, label: impl Into<SharedString>, it
         .child(canvas(move |b, _, _| seen.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .on_click(move |_, window, cx| {
             let b = bounds.get();
-            let items = items(cx);
+            let items = crate::i18n::in_settings_scope(|| items(cx));
             // wide enough for the longest name (estimated, as the select box does: the menu is placed before it is drawn), with the
             // picture (or tick) before it and, in the liquid look, the tick column
             let longest = items.iter().map(|i| if let Item::Action { label, .. } = i { label.chars().count() } else { 0 }).max().unwrap_or(0) as f32;
@@ -5915,12 +5976,12 @@ fn look_update(cx: &mut App, f: impl FnOnce(&mut LookSettings)) {
 
 fn ldropdown<T: Copy + PartialEq + 'static>(id: &'static str, p: &Palette, current: T, options: Vec<(T, String)>, set: fn(&mut LookSettings, T)) -> AnyElement {
     let label = options.iter().find(|(v, _)| *v == current).map(|(_, l)| l.clone()).unwrap_or_default();
-    select_box(id, p, label, move |_| {
+    select_box(id, p, label, move |_| crate::i18n::in_settings_scope(|| {
         options.iter().map(|(v, l)| {
             let v = *v;
             Choice::new(l.clone(), v == current, move |_, cx| look_update(cx, |s| set(s, v)))
         }).collect()
-    })
+    }))
 }
 
 /// DirectLook (Hızlı Bakış, ayrı program) ayarları.
@@ -6104,7 +6165,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         L::Type,
         t!("Metin yazı tipi"),
         None,
-        select_box("look-font", p, font_label, move |cx| {
+        select_box("look-font", p, font_label, move |cx| crate::i18n::in_settings_scope(|| {
             std::iter::once(String::new())
                 .chain(font_choices(cx))
                 .map(|f| {
@@ -6116,8 +6177,8 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     })
                 })
                 .collect()
-        }),
-    ));
+        })),
+    );
     let cur_size = l.look_text_font_size.round() as u32;
     v.push(card(
         p,
@@ -6154,7 +6215,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         L::CircleSlash,
         if allow { t!("Önizlenecek uzantılar") } else { t!("Önizlenmeyecek uzantılar") },
         Some(&shown),
-        button("look-ext-edit", p, t!("Düzenle…"), move |window, cx| {
+        button("look-ext-edit", p, t!("Düzenle…"), move |window, cx| crate::i18n::in_settings_scope(|| {
             let ok = crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |text, _, cx| {
                 let text = normalize_exts(&text.unwrap_or_default());
                 look_update(cx, |s| if allow { s.look_ext_allowlist = text } else { s.look_ext_blocklist = text });
@@ -6168,8 +6229,8 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 window,
                 cx,
             );
-        }),
-    ));
+        })),
+    );
     v
 }
 
@@ -7085,9 +7146,9 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
     let origin = window.window_handle();
     let title = title.to_string();
     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
-    let images = [(t!("Resimler"), "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif")];
-    let exe = [(t!("Programlar"), "*.exe;*.cmd;*.bat")];
-    let toml = [(t!("Ayar dosyası"), "*.toml")];
+    let images = [(crate::i18n::in_settings_scope(|| t!("Resimler")), "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif")];
+    let exe = [(crate::i18n::in_settings_scope(|| t!("Programlar")), "*.exe;*.cmd;*.bat")];
+    let toml = [(crate::i18n::in_settings_scope(|| t!("Ayar dosyası")), "*.toml")];
     let (images, exe, toml) = (
         images.map(|(a, b)| (a.to_string(), b.to_string())),
         exe.map(|(a, b)| (a.to_string(), b.to_string())),
@@ -7119,7 +7180,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
     });
     cx.spawn(async move |cx| {
         let Ok(Some(path)) = rx.await else { return };
-        let _ = cx.update(|cx| match kind {
+        let _ = cx.update(|cx| crate::i18n::in_settings_scope(|| match kind {
             0 => settings::update(cx, |s| s.background_image = Some(path)),
             1 => settings::update(cx, |s| s.ide_path = path.display().to_string()),
             4 => settings::update(cx, |s| s.choose_terminal(path.display().to_string())),
@@ -7222,15 +7283,15 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
                         Ok(1) => false,
                         _ => return,
                     };
-                    cx.update(|cx| {
+                    cx.update(|cx| crate::i18n::in_settings_scope(|| {
                         if !crate::settings_transfer::apply_import(text, dialogs, take, cx) {
                             notice_on(origin, t!("Ayarları içe aktar"), t!("Ayarlar alınamadı. Ayrıntı günlükte.").into(), cx);
                         }
-                    });
+                    }));
                 })
                 .detach();
             }
-        });
+        }));
     })
     .detach();
 }

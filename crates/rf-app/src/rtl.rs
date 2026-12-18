@@ -13,7 +13,19 @@ pub fn display_text(text: &str) -> String {
     if text.starts_with('\u{2067}') && text.ends_with('\u{2069}') {
         return text.to_owned();
     }
-    if first_strong_is_rtl(text) {
+    // A right-to-left sentence that opens with a Latin word (a Persian sentence about
+    // rustyfiles, say) is still a right-to-left paragraph: without the isolate the
+    // toolkit lays it out left to right and its fragments come out reordered. A mostly
+    // Latin text with a right-to-left word in it (a file name) stays as it is.
+    let (mut rtl, mut ltr) = (0usize, 0usize);
+    for c in text.chars() {
+        match bidi_class(c) {
+            BidiClass::R | BidiClass::AL => rtl += 1,
+            BidiClass::L => ltr += 1,
+            _ => {}
+        }
+    }
+    if first_strong_is_rtl(text) || rtl > ltr {
         format!("\u{2067}{text}\u{2069}")
     } else {
         text.to_owned()
@@ -41,7 +53,19 @@ pub fn row_words(text: &str) -> Vec<String> {
     if !body.contains(' ') {
         return Vec::new();
     }
-    body.split_whitespace().map(display_text).collect()
+    // Consecutive Latin words stay one item, so a name like "Windows Terminal" inside a
+    // right-to-left sentence keeps its own left-to-right order instead of reversing.
+    let mut items: Vec<String> = Vec::new();
+    for word in body.split_whitespace() {
+        if !has_rtl(word) && items.last().is_some_and(|last: &String| !has_rtl(last)) {
+            let last = items.last_mut().unwrap();
+            last.push(' ');
+            last.push_str(word);
+        } else {
+            items.push(word.to_string());
+        }
+    }
+    items.iter().map(|w| display_text(w)).collect()
 }
 
 pub fn handle_key_down<T: 'static, M: InputModeKind>(
@@ -419,6 +443,17 @@ mod tests {
         assert_eq!(display_text("\u{2067}سلام\u{2069}"), "\u{2067}سلام\u{2069}");
         assert_eq!(display_text("Folder سلام"), "Folder سلام");
         assert_eq!(display_text("123 سلام"), "\u{2067}123 سلام\u{2069}");
+        // a Persian sentence opening with the Latin program name is a right-to-left paragraph
+        let about = "اگر rustyfiles برای شما مفید است، به پیدا شدن آن توسط دیگران کمک می‌کند.";
+        assert_eq!(display_text(about), format!("\u{2067}{about}\u{2069}"));
+        let latin_first = "rustyfiles را به‌تنهایی می‌سازم؛ هر حمایتی به ادامهٔ کارم کمک می‌کند.";
+        assert_eq!(display_text(latin_first), format!("\u{2067}{latin_first}\u{2069}"));
+        // a short label that is mostly Latin keeps its order
+        assert_eq!(display_text("OneDrive (کاری)"), "OneDrive (کاری)");
+        // the words of such a sentence, for a row drawn from the right: the Latin name is one item
+        assert_eq!(row_words(&display_text(about)).get(1).map(String::as_str), Some("rustyfiles"));
+        let named = display_text("در Windows Terminal باز می‌شود");
+        assert!(row_words(&named).iter().any(|w| w == "Windows Terminal"));
     }
 
     #[test]
