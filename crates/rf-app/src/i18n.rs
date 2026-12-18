@@ -421,7 +421,7 @@ pub fn english_of(shown: &str) -> Option<&'static str> {
                 None => tr,
                 // (the shown text is the Settings one wherever this is asked from:
                 // the map must not depend on the rendering gate above)
-                Some(i) if !partial_key(tr) => en,
+                Some(i) if scoped && !partial_key(tr) => en,
                 Some(i) => table(i).and_then(|t| t.get(&key_id(tr)).copied()).unwrap_or(en),
             };
             m.entry(local).or_insert(en);
