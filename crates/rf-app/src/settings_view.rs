@@ -6178,7 +6178,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 })
                 .collect()
         })),
-    );
+    ));
     let cur_size = l.look_text_font_size.round() as u32;
     v.push(card(
         p,
