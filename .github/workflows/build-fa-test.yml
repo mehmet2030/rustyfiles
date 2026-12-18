@@ -5,6 +5,8 @@ name: Build FA test
 # the release workflow needs signing secrets this fork does not have.
 on:
   workflow_dispatch:
+  push:
+    branches: [feat/i18n-persian]
 
 jobs:
   test:
