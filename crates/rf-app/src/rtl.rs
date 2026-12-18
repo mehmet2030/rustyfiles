@@ -29,8 +29,6 @@ pub fn capacity_line(free: &str, free_word: &str, total: &str) -> String {
     }
 }
 
-pub fn handle_key_down<T: 'static, M: InputModeKind>(
-    state: &Entity<InputBaseState<M>>,
 /// The words of a right-to-left text, each on its own with its isolate, for a row that reads from the right: the toolkit's line
 /// breaker lays a wrapped right-to-left run out wrongly (it measures every line from left to right, so the text runs past its box
 /// and the next line starts at the left), so the words of such a text are handed to the row instead. An empty list means the
@@ -46,6 +44,8 @@ pub fn row_words(text: &str) -> Vec<String> {
     body.split_whitespace().map(display_text).collect()
 }
 
+pub fn handle_key_down<T: 'static, M: InputModeKind>(
+    state: &Entity<InputBaseState<M>>,
     ev: &KeyDownEvent,
     cx: &mut Context<T>,
 ) {

@@ -105,75 +105,64 @@ fn delay_load() {
     }
 }
 
-/// Keys allowed to use Persian while the default mode keeps the rest of the app in English.
-/// These are the sources that build Settings pages and user-facing menus; adding a `t!` there
-/// keeps the key in scope without changing the global locale source list. The list is built
-/// here, from the code, so it never goes stale: a renamed or added text follows at once.
-/// Files that also hold other texts (the file list, a panel) give only the menu-building
-/// functions, by name, so their other texts stay out of scope.
+/// Keys allowed to use Persian: only the twelve Settings sections (General, Appearance, Tabs, Files, Context menu,
+/// Keyboard and mouse, Search, Dock and shell, DirectLook, Add-ons, Advanced, About) are Persian; the rest of the
+/// app, menus included, stays English. These are the sources that build the Settings pages; adding a `t!` there
+/// keeps the key in scope without changing the global locale source list. The list is built here, from the code,
+/// so it never goes stale: a renamed or added text follows at once. A file that also holds other texts (Ferry's
+/// dialogs and toasts) gives only its Settings page function, by name, so its other texts stay out of scope.
 fn partial_translation_keys() {
     const SOURCES: &[&str] = &[
         "src/settings_view.rs",
         "src/settings_rows.rs",
         "src/settings.rs",
-        "src/recycle_settings_view.rs",
         "src/settings_transfer.rs",
         "src/settings_merge.rs",
+        "src/settings_related.rs",
+        "src/settings_reset.rs",
         "src/dock_page.rs",
-        "src/dock/parts.rs",
-        "src/dock/status_card.rs",
-        "src/dock/size_slider.rs",
-        "src/dock/parts_status.rs",
-        "src/dock/app_menu.rs",
-        "src/dock/island_menu.rs",
-        "src/dock/sys_menu.rs",
         "src/desktop_page.rs",
         "src/open_rules_page.rs",
         "src/addons_page.rs",
         "src/bench_view.rs",
-        "src/snip/mod.rs",
-        "src/organizer/mod.rs",
-        "src/organizer/page.rs",
-        "src/organizer/auto.rs",
-        "src/organizer/editor.rs",
-        "src/organizer/preview.rs",
-        "src/ctx_menu.rs",
-        "src/fluent_menu.rs",
-        "src/text_menu.rs",
-        "src/command_palette.rs",
-        "src/actions.rs",
         "src/keymap_editor.rs",
-        "src/shell/desktop/menus.rs",
-        "src/select_box.rs",
+        "src/organizer/page.rs",
     ];
-    // (file, first function, next function): the menu-building functions in files that also
-    // hold other texts. An empty end means the function runs to the end of the file.
+    // (file, first function, next function): the Settings page in a file that also holds other texts.
     const SCOPES: &[(&str, &str, &str)] = &[
-        // Ferry also contains transfer dialogs and toasts; only its user-facing menu and Settings page are in partial scope.
-        ("src/ferry.rs", "pub(crate) fn menu_items(", "pub(crate) fn open_settings("),
         ("src/ferry.rs", "pub(crate) fn page(", "pub(crate) fn page_seen("),
-        ("src/workspace.rs", "fn tab_menu(", "fn crumb_menu("),
-        ("src/workspace.rs", "fn crumb_menu(", "fn toggle_quick_look("),
-        ("src/sidebar_tree.rs", "fn sidebar_own_menu(", "fn scratch("),
-        ("src/bookmarks_bar.rs", "fn bookmarks_bar_menu(", "fn start_bookmark_rename("),
-        ("src/bookmarks_bar.rs", "fn bookmark_items(", ""),
-        ("src/tags.rs", "pub fn menu_items(", "pub fn parse_query("),
-        ("src/recycle_view.rs", "fn context_menu(", "fn button("),
-        ("src/git_ui.rs", "fn show_sync_menu(", "fn repo_name("),
-        ("src/git_ui.rs", "pub fn branch_menu(", "fn checkout("),
-        ("src/disk_usage.rs", "fn context_menu(", "fn layout("),
-        ("src/folder_view/prop_cols.rs", "fn property_sort_items(", "fn props_group_by("),
-        ("src/folder_view/prop_cols.rs", "fn prop_status(", "fn property_group_items("),
-        ("src/folder_view/prop_cols.rs", "fn property_group_items(", "fn gather("),
     ];
-    // Keys that are not `t!(...)` call sites but reach `t()` through a variable:
-    // the Settings page names in `PAGES` (settings_view.rs) are translated with
-    // `t(label)` when the page list is drawn.
+    // Keys that are not `t!(...)` call sites but reach `t()` through a variable: the Settings category and
+    // sub-page names and blurbs in `settings_nav.rs` (`CATS`, `SUBS`, `shown_name`) and the page names in
+    // `PAGES` (settings_view.rs) are translated with `t(label)` when the lists are drawn.
     const EXTRA_KEYS: &[&str] = &[
-        "Genel", "Görünüm", "Dock", "Masaüstü", "Sayfa düzeni",
-        "Dosyalar ve klasörler", "Dosya türleri", "Eylemler", "Etiketler",
-        "DirectLook", "HyperSearch", "Ferry", "Eklentiler", "Gelişmiş",
-        "Hız testi", "Dosya düzenleyici", "Hakkında",
+        "Akıcı kaydırma", "Ana Sayfa", "Ana Sayfa'nın bölümleri", "Animasyonlar, menüler, Dosya Gezgini görünümü, durum çubuğu",
+        "Arama", "Arayüzün dili, tarih ve boyut biçimi", "Araç ve adres çubuğu", "Araç çubuğunun düğmeleri ve sırası, adres çubuğu",
+        "Arşivler", "Arşivleri açma, sıkıştırma ve çıkarma", "Ayarları dışa ve içe aktarma, ayar dosyası", "Ayarları yedekle",
+        "Açık ve koyu tema, arka plan, simge teması, yazı tipi", "Açılışta ne açılır, Windows ile başlatma, arka planda çalışma", "Başlangıç", "Başlat, arama, hava durumu",
+        "Bölümler, sürücüler, klasör ağacı, satır yoğunluğu", "Davranış", "Dil ve bölge", "DirectLook",
+        "DirectLook'u açma, penceresi ve davranışı", "Dock", "Dock ve kabuk", "Dock'u açma, boyutu, konumu, gizlenmesi, görünüşü",
+        "Dock: alt ada", "Dock: orta ada", "Dock: sağ ada", "Dock: sol ada",
+        "Dock: üst ada", "Dosya arama ve dizin", "Dosya düzenleyici", "Dosya türleri",
+        "Dosyalar", "Dosyalar ve klasörler", "Düzen ve sıralama", "Düzenleyici, Git durumu",
+        "Eklenti mağazası", "Eklentiler", "Eklentileri ve temaları kurma, kaldırma", "Etiketler",
+        "Etiketlerin adları ve renkleri", "Eylemler", "Ferry", "Gelişmiş",
+        "Geliştirici", "Genel", "Gizli öğeler, uzantılar, küçük resimler", "Görüntüleme",
+        "Görünüm", "Günlük dosyası, önbellek, betikler", "Hakkında", "Hangi dosyaların önizleneceği",
+        "Hangi dosyanın hangi programla açılacağı", "Her yerden arama: kısayolu, web araması, yer imleri", "HyperMouse", "HyperSearch",
+        "Hız testi", "Kaydırma ve fare", "Kenar çubuğu", "Klasör boyutları",
+        "Klasörlerde arama, hızlı arama dizini", "Klasörlere kısa adlar", "Klasörleri kurallarla düzenleme", "Klasörlerin toplam boyutu, ağ sürücüleri, Everything",
+        "Klavye kısayolları, komut paleti", "Klavye ve fare", "Kopyalama ilerlemesi, bitince bildirim ve ses", "Kopyalama ve taşıma",
+        "Kısayollar", "Masaüstü", "Menüdeki komutlar ve menünün davranışı", "Pencere",
+        "Performans", "Performans bilgisi", "Resim zemini, videolar, metin", "Sayfa düzeni",
+        "Sağ tık menüsü", "Sekmeler", "Sezonsal", "Silme onayı, Geri Dönüşüm Kutusu, yeniden adlandırma",
+        "Silme ve adlandırma", "Sürükle-bırak, kopyalama hızı ve doğrulama", "Sürüm, güncellemeler, lisanslar", "Takma adlar",
+        "Tanılama", "Tek tıklama, klasörde yazmak, seçim", "Tema ve renkler", "Tepsi, saat, takvim, bildirimler",
+        "Uygulamalar, önizlemeler, simgeler", "Varsayılan dosya yöneticisi, Windows kabuğu, Aç / Kaydet", "Varsayılan düzen, sıralama, gruplama, sütunlar", "Windows ile bütünleşme",
+        "Yakındaki cihazlara dosya gönderme", "Yeni sekme, son sekme kapanınca, sekme görünümü", "Yeri ve gösterdiği bilgiler", "Yönetici izinleri",
+        "Yönetici izni gereken özellikler", "Yılbaşı gibi dönemlerin süsleri", "rustyfiles masaüstü ve simgeleri", "rustyfiles'ın hızını bu bilgisayarda ölçme",
+        "Çift bölme", "Önizleme paneli", "Önizlenecek dosyalar", "İki bölme, yönü ve kapanınca ne olacağı",
+        "İmleç hareket bulanıklığı, sallayınca büyüyen imleç", "İçerik", "İşlemler ve bildirimler",
     ];
 
     fn ws(bytes: &[u8], mut i: usize) -> usize {

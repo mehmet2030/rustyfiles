@@ -80,7 +80,7 @@ impl Lang {
 
     /// Every language offered: Turkish, English, then the locale files, by name. Right-to-left
     /// languages are left out until GPUI lays text out right to left (they draw reversed now),
-    /// except Persian: its Settings and menus are translated, and the rest stays English
+    /// except Persian: only its twelve Settings sections are translated, and the rest stays English
     /// (see [`TranslationScope`]; issue 769).
     pub fn all() -> Vec<Lang> {
         let mut v = vec![Lang::Tr, Lang::En];
@@ -105,12 +105,13 @@ impl Lang {
 const RTL: &[&str] = &["ar", "he-IL", "fa-IR"];
 
 /// How much of a language with a partial translation is used. Persian is the only
-/// one so far: its full translation waits on right-to-left drawing (issue 769), so
-/// its Settings and menus are translated and the rest stays English.
+/// one so far: only its twelve Settings sections are translated and the rest of the
+/// app, menus included, stays English. `Full` is kept so an older settings file
+/// still loads; it is no longer offered and `scope()` never returns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum TranslationScope {
-    /// Settings and menus in the language, everything else in English.
+    /// The twelve Settings sections in the language, everything else in English.
     #[default]
     SettingsAndMenus,
     /// The whole interface in the language.
@@ -251,7 +252,7 @@ fn system_lang() -> Lang {
 // 0 = Tr, 1 = En, 2 + i = LOCALES[i] (resolved; never System).
 static ACTIVE: AtomicU16 = AtomicU16::new(0);
 
-/// Languages whose translation is partial: only the Settings + menu texts come
+/// Languages whose translation is partial: only the Settings texts come
 /// from their table (see `PARTIAL_TRANSLATION_IDS`); the rest falls back to English.
 const PARTIAL: &[&str] = &["fa-IR"];
 
@@ -304,11 +305,8 @@ pub fn set_scope(scope: TranslationScope) {
 }
 
 fn scope() -> TranslationScope {
-    #[cfg(test)]
-    let code = TEST_SCOPE.get().unwrap_or_else(|| SCOPE.load(Ordering::Relaxed));
-    #[cfg(not(test))]
-    let code = SCOPE.load(Ordering::Relaxed);
-    if code == 0 { TranslationScope::SettingsAndMenus } else { TranslationScope::Full }
+    // Persian is Settings-only in this build: a `Full` stored by an older version is ignored.
+    TranslationScope::SettingsAndMenus
 }
 
 /// The words of the relative times ("5 minutes ago") in the active language, for `rf-core` (which has no table of its own).
@@ -612,14 +610,15 @@ mod tests {
         // a Settings text renders in Persian (the table holds the display form,
         // wrapped in isolates so a wrapped line starts from the right)
         assert_eq!(t("Dil"), crate::rtl::display_text("زبان"));
-        // a file-list text falls back to English ("Bu klasör boş" is the empty-folder
-        // message: it is not among the Settings + menu ids, and "Yeni klasör" would
-        // not do here, it is the file menu's New folder)
+        // a file-list text falls back to English ("Bu klasör boş" is the empty-folder message)
         assert!(!PARTIAL_TRANSLATION_IDS.contains(&key_id("Bu klasör boş")));
         assert_eq!(t("Bu klasör boş"), "This folder is empty");
-        // full scope renders the file-list text in Persian
+        // a menu text falls back to English too: only the Settings sections are Persian
+        assert!(!PARTIAL_TRANSLATION_IDS.contains(&key_id("Yeni klasör")));
+        assert_eq!(t("Yeni klasör"), "New folder");
+        // a stored Full scope from an older version is ignored
         set_scope(TranslationScope::Full);
-        assert_eq!(t("Bu klasör boş"), crate::rtl::display_text("این پوشه خالی است"));
+        assert_eq!(t("Bu klasör boş"), "This folder is empty");
         set(Lang::Tr);
         set_scope(TranslationScope::SettingsAndMenus);
     }
