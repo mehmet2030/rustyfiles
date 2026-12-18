@@ -1,0 +1,26 @@
+name: Publish FA portable
+
+# Fork only, one-shot: put the built portable zip on the fa.2 release
+# (the API credential here cannot upload release assets directly).
+on:
+  push:
+    branches: [feat/i18n-persian]
+    paths: [.github/workflows/publish-fa-portable.yml]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustyfiles-fa-x64
+          run-id: 50304923897
+          github-token: ${{ github.token }}
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload v1.3.2-fa.2 rustyfiles-1.3.2-fa.2-portable.zip --clobber --repo ${{ github.repository }}
