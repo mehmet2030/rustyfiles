@@ -3964,7 +3964,7 @@ dependencies = [
 
 [[package]]
 name = "gpustress"
-version = "1.3.3"
+version = "1.3.4-fa.1"
 dependencies = [
  "windows",
 ]
@@ -8321,7 +8321,7 @@ dependencies = [
 
 [[package]]
 name = "rustdecoder"
-version = "1.3.3"
+version = "1.3.4-fa.1"
 dependencies = [
  "crc32fast",
  "flate2",
