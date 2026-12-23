@@ -17,6 +17,47 @@ use std::sync::{LazyLock, OnceLock};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
+include!(concat!(env!("OUT_DIR"), "/partial_translation_keys.rs"));
+
+/// The Settings texts, by id: built at build time from the code (see build.rs).
+/// In the partial Persian mode («فارسی (فقط تنظیمات)») only these may come from the
+/// Persian table, and only while Settings itself is being built (see
+/// [`in_settings_scope`]); everywhere else the same key falls back to English, so
+/// keys shared with the context menu or the sidebar do not leak Persian there.
+static PARTIAL_TRANSLATION_IDS: LazyLock<std::collections::HashSet<u32>> =
+    LazyLock::new(|| PARTIAL_TRANSLATION_KEYS.iter().map(|key| key_id(key)).collect());
+
+thread_local! {
+    /// How deeply the current thread is inside building Settings.
+    static SETTINGS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` as part of building Settings, so the partial Persian mode uses its
+/// Settings texts inside it. Nesting is allowed; depth is restored even on panic.
+pub fn in_settings_scope<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SETTINGS_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    SETTINGS_DEPTH.with(|d| d.set(d.get() + 1));
+    let _guard = Guard;
+    f()
+}
+
+fn rendering_settings() -> bool {
+    SETTINGS_DEPTH.with(|d| d.get() > 0)
+}
+
+/// Whether the partial Persian mode is active.
+pub fn partial_persian() -> bool {
+    active() == Lang::FaSettings
+}
+
+fn fa_index() -> Option<u16> {
+    LOCALES.iter().position(|l| l.0 == "fa-IR").map(|i| i as u16)
+}
 
 /// The English table. The file stays in rf-app's source folder, where contributors add a pair next to each new text (AGENTS.md).
 #[path = "../../rf-app/src/i18n_en.rs"]
@@ -31,6 +72,9 @@ pub enum Lang {
     Tr,
     En,
     Other(u16),
+    /// Persian in the twelve Settings sections only; the rest of the app stays
+    /// English («فارسی (فقط تنظیمات)», beside the full «فارسی»).
+    FaSettings,
 }
 
 impl Lang {
@@ -40,6 +84,7 @@ impl Lang {
             Lang::System => "system",
             Lang::Tr => "tr",
             Lang::En => "en",
+            Lang::FaSettings => "fa-IR-settings",
             Lang::Other(i) => LOCALES.get(i as usize).map_or("en", |l| l.0),
         }
     }
@@ -49,6 +94,7 @@ impl Lang {
             "system" => Lang::System,
             "tr" | "tr-TR" => Lang::Tr,
             "en" | "en-US" => Lang::En,
+            "fa-IR-settings" => Lang::FaSettings,
             c => LOCALES.iter().position(|l| l.0.eq_ignore_ascii_case(c)).map_or(Lang::System, |i| Lang::Other(i as u16)),
         }
     }
@@ -67,6 +113,7 @@ impl Lang {
             Lang::System => "",
             Lang::Tr => "Türkçe",
             Lang::En => "English",
+            Lang::FaSettings => "فارسی (فقط تنظیمات)",
             Lang::Other(_) => {
                 let code = self.code();
                 NATIVE.iter().find(|n| n.0 == code).map_or(code, |n| n.1)
@@ -81,6 +128,10 @@ impl Lang {
         let mut v = vec![Lang::Tr, Lang::En];
         let mut others: Vec<Lang> = (0..LOCALES.len() as u16).map(Lang::Other).collect();
         others.sort_by_key(|l| l.native_name().to_lowercase());
+        // the partial Persian entry sits right after the full Persian one
+        if let Some(pos) = others.iter().position(|l| l.code() == "fa-IR") {
+            others.insert(pos + 1, Lang::FaSettings);
+        }
         v.extend(others);
         v
     }
@@ -241,6 +292,7 @@ pub fn set(lang: Lang) {
     let code = match l {
         Lang::Tr | Lang::System => 0,
         Lang::En => 1,
+        Lang::FaSettings => u16::MAX,
         Lang::Other(i) => 2 + i,
     };
     #[cfg(any(test, feature = "test-threads"))]
@@ -251,6 +303,7 @@ pub fn set(lang: Lang) {
     rf_core::format::set_relative_words(relative_words);
     // (the size names of the language, where it has its own: issue 283, "МБ instead of MB" in Russian)
     rf_core::format::set_units(match l {
+        Lang::FaSettings => None,
         Lang::Other(_) => rf_core::format::units_for(l.code()),
         _ => None,
     });
@@ -288,6 +341,7 @@ pub fn active() -> Lang {
     match code {
         0 => Lang::Tr,
         1 => Lang::En,
+        u16::MAX => Lang::FaSettings,
         n => Lang::Other(n - 2),
     }
 }
@@ -330,18 +384,21 @@ fn table(i: u16) -> Option<&'static HashMap<u32, &'static str>> {
 /// finds things by the names people read in English issues, notes and changelogs (issue 381). `None` for English itself and for a
 /// text no table has. A table per language from shown text to English, made once.
 pub fn english_of(shown: &str) -> Option<&'static str> {
-    static MAPS: LazyLock<parking_lot::Mutex<HashMap<u16, &'static HashMap<&'static str, &'static str>>>> =
+    static MAPS: LazyLock<parking_lot::Mutex<HashMap<u32, &'static HashMap<&'static str, &'static str>>>> =
         LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+    let scoped = partial_persian();
     let (lang, i) = match active() {
         Lang::En => return None,
-        Lang::Tr | Lang::System => (u16::MAX, None),
-        Lang::Other(i) => (i, Some(i)),
+        Lang::Tr | Lang::System => (u16::MAX as u32, None),
+        Lang::FaSettings => (u16::MAX as u32 - 1, fa_index()),
+        Lang::Other(i) => (i as u32, Some(i)),
     };
     let map = *MAPS.lock().entry(lang).or_insert_with(|| {
         let mut m: HashMap<&'static str, &'static str> = HashMap::with_capacity(EN.len());
         for (&tr, &en) in EN.iter() {
             let local = match i {
                 None => tr,
+                Some(_) if scoped && !partial_key(tr) => en,
                 Some(i) => table(i).and_then(|t| t.get(&key_id(tr)).copied()).unwrap_or(en),
             };
             m.entry(local).or_insert(en);
@@ -356,11 +413,26 @@ pub fn key_id(key: &str) -> u32 {
     key.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
 }
 
+/// Whether `key` is one of the Settings texts the partial Persian mode may use.
+fn partial_key(key: &str) -> bool {
+    PARTIAL_TRANSLATION_IDS.contains(&key_id(key))
+}
+
 /// Looks `key` up in the active non-Turkish language (None when missing).
 fn lookup(key: &str) -> Option<&'static str> {
     match active() {
         Lang::Tr | Lang::System => None,
         Lang::En => EN.get(key).copied(),
+        Lang::FaSettings => {
+            if rendering_settings() && partial_key(key) {
+                fa_index()
+                    .and_then(|i| table(i))
+                    .and_then(|t| t.get(&key_id(key)).copied())
+                    .or_else(|| EN.get(key).copied())
+            } else {
+                EN.get(key).copied()
+            }
+        }
         Lang::Other(i) => table(i).and_then(|t| t.get(&key_id(key)).copied()).or_else(|| EN.get(key).copied()),
     }
 }
@@ -401,6 +473,14 @@ pub fn tx(tr: &'static str, en: &'static str) -> &'static str {
     match active() {
         Lang::Tr | Lang::System => tr,
         Lang::En => en,
+        Lang::FaSettings => {
+            let key = format!("en:{en}");
+            if rendering_settings() && partial_key(&key) {
+                fa_index().and_then(|i| table(i)).and_then(|t| t.get(&key_id(&key)).copied()).unwrap_or(en)
+            } else {
+                en
+            }
+        }
         Lang::Other(i) => table(i).and_then(|t| t.get(&key_id(&format!("en:{en}"))).copied()).unwrap_or(en),
     }
 }
@@ -443,6 +523,8 @@ fn template(key: &str) -> Option<&'static str> {
         Lang::Other(i) => table(i).and_then(|t| t.get(&key_id(key)).copied()),
         _ => None,
     }
+    // (the partial Persian mode keeps English templates: counted texts outside
+    // Settings stay English, and Settings itself has none of these)
 }
 
 /// Percentage in the UI language's order: Turkish "%53", English "53%", French "53 %".
@@ -630,4 +712,42 @@ mod tests {
             "{n} dakika önce"
         );
     }
+    #[test]
+    fn both_persian_entries_and_partial_scope() {
+        // both entries, distinct names, partial right after full
+        let all = Lang::all();
+        let fa = Lang::from_code("fa-IR");
+        let pos = all.iter().position(|l| *l == fa).expect("full Persian offered");
+        assert_eq!(fa.native_name(), "فارسی");
+        assert_eq!(all[pos + 1], Lang::FaSettings);
+        assert_eq!(Lang::FaSettings.native_name(), "فارسی (فقط تنظیمات)");
+        assert_eq!(Lang::from_code("fa-IR-settings"), Lang::FaSettings);
+        assert_eq!(Lang::FaSettings.code(), "fa-IR-settings");
+        assert!(fa.is_rtl());
+        assert!(!Lang::FaSettings.is_rtl(), "partial mode keeps the English layout");
+
+        // full Persian: Persian everywhere, About sentence keeps its Latin word in place
+        set(fa);
+        assert_eq!(t("Yeni sekmede aç"), "بازکردن در زبانه جدید");
+        let about = t("rustyfiles: Windows için hızlı, ücretsiz ve açık kaynak dosya yöneticisi.");
+        assert!(about.starts_with("rustyfiles:"), "{about}");
+        assert!(about.contains("Windows"), "{about}");
+
+        // partial: English outside Settings (context menu, sidebar names), Persian inside
+        set(Lang::FaSettings);
+        assert_eq!(t("Yeni sekmede aç"), "Open in new tab");
+        assert_eq!(t("Ana Sayfa"), "Home");
+        assert_eq!(t("Masaüstü"), "Desktop");
+        in_settings_scope(|| {
+            assert_eq!(t("Ana Sayfa"), "خانه");
+            assert_eq!(t("Genel"), "عمومی");
+            let about = t("rustyfiles: Windows için hızlı, ücretsiz ve açık kaynak dosya yöneticisi.");
+            assert!(about.starts_with("rustyfiles:"), "{about}");
+            assert!(about.contains("Windows"), "{about}");
+        });
+        // and English again once Settings is done
+        assert_eq!(t("Genel"), "General");
+        set(Lang::Tr);
+    }
+
 }

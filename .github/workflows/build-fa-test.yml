@@ -1,0 +1,88 @@
+name: Build FA test
+
+# Fork only (mehmet2030/rustyfiles): a Windows x64 test build of a branch, by hand.
+# It is not part of upstream CI: the x64 `build` job there uploads no artifact, and
+# the release workflow needs signing secrets this fork does not have.
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/i18n-persian]
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
+      - name: Test
+        run: cargo test -p rf-i18n -p rf-settings -p rf-app -p rf-win -p rf-core
+
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - name: Build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: release-x64
+          save-if: false
+      - name: Release build
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+      - name: Collect the program files (as upstream release.yml does)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory publish, launcher/x64 -Force | Out-Null
+          Copy-Item target/release/rustyfiles.exe, target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release/rustyfiles-elevated.exe, target/release/rustyfiles-launcher.exe, target/release/rustyfiles_dialog.dll, LICENSE publish
+          @"
+          rustyfiles 1.3.4-fa.1 (portable, Windows x64)
+          Persian build on upstream v1.3.3, with both Persian modes in Settings > Language:
+          the full Persian entry translates the whole app (right to left), and the
+          Settings-only Persian entry translates only the twelve Settings sections
+          (General, Appearance, Tabs, Files, Context menu, Keyboard and mouse, Search,
+          Dock and shell, DirectLook, Add-ons, Advanced, About);
+          the rest of the app, menus included, stays English in that mode.
+          Keep the whole folder together; run the rustyfiles.exe at its root.
+          Your settings live in the data folder beside it.
+          "@ | Set-Content publish/PERSIAN-BUILD.txt -Encoding utf8
+          # the launcher is not a program file: it takes the place of Velopack's stub at the root
+          Move-Item publish/rustyfiles-launcher.exe launcher/x64/
+      - name: Install vpk
+        run: dotnet tool install -g vpk --version 1.2.161
+      - name: Pack like upstream (Velopack portable)
+        shell: pwsh
+        run: |
+          vpk pack -u rustyfiles -v 1.3.4-fa.1 -p publish -e rustyfiles.exe --packTitle rustyfiles --packAuthors "Özer Güzel" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a" --signParallel 1 --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File ${{ github.workspace }}/scripts/vpk-sign.ps1 ${{ github.workspace }}/launcher/x64/rustyfiles-launcher.exe {{file}}"
+          if ($LASTEXITCODE -ne 0) { throw "vpk pack failed" }
+          Get-ChildItem Releases | Format-Table Name, Length
+      - name: Check the portable zip layout and launcher
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead("$PWD/Releases/rustyfiles-win-Portable.zip")
+          $names = @($zip.Entries | ForEach-Object { $_.FullName })
+          $names | ForEach-Object { Write-Host $_ }
+          foreach ($want in @('rustyfiles.exe', 'Update.exe', '.portable', 'current/rustyfiles.exe', 'current/directlook.exe', 'current/rustyfiles-shellguard.exe', 'current/rustyfiles-elevated.exe', 'current/rustyfiles_dialog.dll', 'current/LICENSE', 'current/PERSIAN-BUILD.txt')) {
+            if ($names -notcontains $want) { throw "the portable zip is missing $want" }
+          }
+          $entry = $zip.Entries | Where-Object { $_.FullName -eq 'rustyfiles.exe' }
+          $stream = $entry.Open()
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $rootHash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+          $stream.Close(); $zip.Dispose()
+          $launcherHash = (Get-FileHash launcher/x64/rustyfiles-launcher.exe -Algorithm SHA256).Hash
+          if ($rootHash -ne $launcherHash) { throw "the root rustyfiles.exe is not our launcher" }
+          Write-Host "root rustyfiles.exe is our launcher; layout is the upstream portable layout"
+          Copy-Item Releases/rustyfiles-win-Portable.zip rustyfiles-1.3.4-fa.1-portable.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-fa-x64
+          path: rustyfiles-1.3.4-fa.1-portable.zip
+          if-no-files-found: error

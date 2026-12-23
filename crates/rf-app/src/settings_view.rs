@@ -1260,6 +1260,11 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
 
 /// `lens_owner`: this page owns the window's settings lens (see `FolderView::lens_owner`); only then is the selected entry glass.
 pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle) -> AnyElement {
+    // the partial Persian mode («فارسی (فقط تنظیمات)») translates only while Settings is built
+    crate::i18n::in_settings_scope(|| render_inner(p, window, cx, lens_owner, scroll))
+}
+
+fn render_inner(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle) -> AnyElement {
     use gpui_kit::component::input::InputState;
     let at = ui(cx).at;
     let page = at.sub.and_then(old_page_of);
@@ -2153,7 +2158,9 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 s.language,
                 std::iter::once((Lang::System, t!("Sistem ayarını kullan").to_string()))
                     .chain(Lang::all().into_iter().map(|l| {
-                        let label = if l.is_rtl() {
+                        // both Persian entries keep their exact names, so they are not confused:
+                        // «فارسی» (full) and «فارسی (فقط تنظیمات)» (Settings sections only)
+                        let label = if l.is_rtl() && l.code() != "fa-IR" {
                             format!("{} (beta)", l.native_name())
                         } else {
                             l.native_name().to_string()

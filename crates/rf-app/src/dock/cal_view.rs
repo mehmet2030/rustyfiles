@@ -70,7 +70,7 @@ fn calendar_lang(lang: crate::i18n::Lang) -> CalendarLocale {
     match lang {
         crate::i18n::Lang::System => CalendarLocale::System,
         crate::i18n::Lang::Tr => CalendarLocale::Turkish,
-        crate::i18n::Lang::En => CalendarLocale::English,
+        crate::i18n::Lang::En | crate::i18n::Lang::FaSettings => CalendarLocale::English,
         tag @ crate::i18n::Lang::Other(_) => CalendarLocale::Named(tag.code()),
     }
 }
