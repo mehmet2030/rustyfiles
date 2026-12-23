@@ -1666,8 +1666,10 @@ pub(crate) fn link_of(field: &str) -> Option<String> {
 /// The last version whose search results still say "Renamed from …" for the names this redesign changed (two versions after the
 /// one it ships in), and the last whose pages still say "Moved here from …" (one version). Set by the lead when the branch merges:
 /// the old names stay search words after that (`settings_search::OLD_NAMES`), only the lines go.
-pub(crate) const RENAMED_UNTIL: &str = "1.3.6";
-pub(crate) const MOVED_UNTIL: &str = "1.3.5";
+// shifted one version in this fork: its version reads 1.3.6-fa.1 while the base is
+// upstream 1.3.5, so the trails keep the same lifetime as upstream's
+pub(crate) const RENAMED_UNTIL: &str = "1.3.7";
+pub(crate) const MOVED_UNTIL: &str = "1.3.6";
 
 /// Whether a trail is still shown in version `now`: its release numbers are at most `until`'s (a beta of a version counts as that
 /// version; a number that cannot be read shows the trail, which is the harmless side).

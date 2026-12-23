@@ -229,7 +229,10 @@ mod tests {
 
     #[test]
     fn every_interface_language_matches_the_same_list() {
-        let languages = rf_i18n::Lang::all();
+        // the partial Persian entry («فارسی (فقط تنظیمات)») has no emoji file of its own:
+        // outside Settings it is English, emoji names included
+        let languages: Vec<_> = rf_i18n::Lang::all().into_iter()
+            .filter(|l| *l != rf_i18n::Lang::FaSettings).collect();
         assert_eq!(FILES.len(), languages.len() + 1);
         for lang in languages {
             let tag = lang.code();
