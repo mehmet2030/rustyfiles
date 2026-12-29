@@ -4,13 +4,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use rf_ui::tokens::{space, typography};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use super::geometry::{self, Rect};
-use super::viewer::{Prepared, Probe, Viewer, pick};
+use super::viewer::{Prepared, Probe, Viewer, pick_for};
 use crate::look::config::LookSettings;
 use crate::t;
 use crate::theme::{self, Palette};
@@ -48,14 +48,21 @@ pub(crate) fn hwnd_of(window: &Window) -> isize {
 
 pub struct LookWindow {
     pub(crate) path: PathBuf,
+    /// The second file when two are compared (`path` is then the left one).
+    pub(crate) other: Option<PathBuf>,
     pub(crate) title: SharedString,
     pub(crate) pinned: bool,
     pub(crate) topmost: bool,
+    /// True once this preview has been the active foreground window (the activation observer handles
+    /// deactivation from then on; see `opener_watch_step`, issue 4445).
+    was_active: bool,
     /// Başlık çubuğu içeriğin üstünde durur ve kendiliğinden gizlenir (resim, video).
     pub(crate) overlay_titlebar: bool,
     /// The bar over the content is on the screen (only for `overlay_titlebar`; the other bar is always there).
     chrome_shown: bool,
     more_open: bool,
+    /// The lower edge of the "More" menu as last laid out.
+    more_bottom: std::rc::Rc<std::cell::Cell<Pixels>>,
     pub(crate) busy: bool,
     /// Gövdeden sürükleme dosyayı dışarı sürükler (kendi sürüklemesi olmayan içerikte).
     pub(crate) drag_by_body: bool,
@@ -63,6 +70,10 @@ pub struct LookWindow {
     pub(crate) hwnd: isize,
     /// Her yüklemede artar: içerik geçiş animasyonu yeniden başlar.
     load_gen: u64,
+    /// The fade's own count: it moves only for a file shown after a pause, not while the arrows step through a folder (issue 1949:
+    /// each picture started from invisible again, and stepping fast blinked).
+    fade_gen: u64,
+    last_load: Option<std::time::Instant>,
     /// Otomatik yeniden yükleme: dosyanın klasörü izlenir.
     _watch: Option<rf_win::watch::DirWatch>,
     _watch_task: Option<Task<()>>,
@@ -70,6 +81,8 @@ pub struct LookWindow {
     _hide: Option<Task<()>>,
     /// The file being opened off the UI thread (a slow place, see `load_in_background`).
     _loading: Option<Task<()>>,
+    /// Stops the reads of the file opened off the UI thread when it goes: another file, or the window closed (issue 2301).
+    _load_abort: Option<LoadAbort>,
     _subs: Vec<Subscription>,
     viewer: Box<dyn Viewer>,
     /// Pencerenin bizim verdiğimiz son boyutu (pencerenin bildirdiği haliyle).
@@ -80,10 +93,100 @@ pub struct LookWindow {
     resizing_until: Option<std::time::Instant>,
 }
 
+/// Decision for the fallback foreground watcher that runs while a preview has not yet been active
+/// (either "focus on open" is off, issue 235, or Windows refused activation, issue 4445).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenerWatch {
+    KeepWatching,
+    HandOff,
+    Close,
+}
+
+fn opener_watch_step(front: isize, hwnd: isize, opener: isize, was_active: bool, pinned: bool, close_on_lost_focus: bool) -> OpenerWatch {
+    if was_active || front == hwnd {
+        return OpenerWatch::HandOff;
+    }
+    if front != 0 && front != opener && !pinned && close_on_lost_focus {
+        return OpenerWatch::Close;
+    }
+    OpenerWatch::KeepWatching
+}
+
+/// Whether a plain key closes the preview. Space only when it is pressed here: held down in the list to open the preview, its
+/// repeats come to this window as soon as a click in it gives it the keyboard, and the preview closed under the pointer.
+fn closes(key: &str, held: bool) -> bool {
+    key == "escape" || (key == "space" && !held)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    CloseMenu,
+    CloseWindow,
+    Pass,
+}
+
+/// With the "More" menu open, Escape dismisses the menu first instead of closing the preview window.
+/// A held Escape repeat after dismissing the menu is ignored so holding the key does not also close the preview.
+fn close_action(key: &str, held: bool, more_open: bool) -> CloseAction {
+    if key == "escape" {
+        if more_open {
+            CloseAction::CloseMenu
+        } else if !held {
+            CloseAction::CloseWindow
+        } else {
+            CloseAction::Pass
+        }
+    } else if closes(key, held) {
+        CloseAction::CloseWindow
+    } else {
+        CloseAction::Pass
+    }
+}
+
+/// Whether fitting the next file changes the window size enough to see. A frame or two of
+/// difference is the window settling on the size it was asked for, not a new size.
+fn size_changes(cur: (f32, f32), size: (f32, f32)) -> bool {
+    (cur.0 - size.0).abs() > 2.0 || (cur.1 - size.1).abs() > 2.0
+}
+
 /// Dosyanın klasöründe değişiklik oldu: yeniden yüklensin mi? Silinme ya da geri gelme her zaman
 /// (Bilgi kartına "dosya yok" ile geçilir); içerik değişikliği yalnız otomatik yeniden yükleme açıksa.
 fn should_reload(auto_reload: bool, existed: bool, exists: bool, changed: bool) -> bool {
     existed != exists || (auto_reload && exists && changed)
+}
+
+/// The switches that stop the reads of files being opened off the UI thread, by path (a viewer's loader is only given the
+/// file, see `crate::look::viewer::Viewer::loader`).
+static LOAD_ABORTS: std::sync::Mutex<Vec<(PathBuf, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = std::sync::Mutex::new(Vec::new());
+
+/// The switch that stops the reads of `path` once its window lets it go; a fresh one that nothing sets when no window opens it.
+pub(crate) fn load_abort(path: &std::path::Path) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let list = LOAD_ABORTS.lock().unwrap_or_else(|e| e.into_inner());
+    list.iter().find(|(p, _)| p == path).map(|(_, a)| a.clone()).unwrap_or_default()
+}
+
+/// Held by the window while the file it opened off the UI thread is its own: let go (another file, the window closed), the
+/// file's reads stop (issue 2301: a 75 GB video on a NAS was read for minutes after its preview was closed).
+pub(crate) struct LoadAbort {
+    path: PathBuf,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LoadAbort {
+    fn new(path: PathBuf) -> LoadAbort {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut list = LOAD_ABORTS.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|(p, _)| *p != path);
+        list.push((path.clone(), flag.clone()));
+        LoadAbort { path, flag }
+    }
+}
+
+impl Drop for LoadAbort {
+    fn drop(&mut self) {
+        self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        LOAD_ABORTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, f)| !(*p == self.path && std::sync::Arc::ptr_eq(f, &self.flag)));
+    }
 }
 
 /// The same off the UI thread, for a file on a network drive or another slow place: the file is
@@ -91,7 +194,7 @@ fn should_reload(auto_reload: bool, existed: bool, exists: bool, changed: bool) 
 /// PDF), the viewer picked here and prepared by the caller.
 pub(crate) async fn load_viewer(path: PathBuf, cx: &mut AsyncApp) -> (Box<dyn Viewer>, Probe) {
     let probe = cx.background_executor().spawn(async move { Probe::read(&path) }).await;
-    let mut viewer = pick(&probe);
+    let mut viewer = cx.update(|cx| pick_for(&probe, cx));
     log::debug!("look: {} → {} (opened off the UI thread)", probe.path.display(), viewer.name());
     if let Some(load) = viewer.loader() {
         let p = probe.clone();
@@ -132,7 +235,7 @@ impl Viewer for Opening {
             .items_center()
             .justify_center()
             .gap_2()
-            .child(Icon::new(L::LoaderCircle).size(px(20.)).text_color(p.text_secondary))
+            .child(Icon::new(L::LoaderCircle).size(icon::XL).text_color(p.text_secondary))
             .child(div().text_sm().text_color(p.text_secondary).child(t!("Açılıyor…")))
             .into_any_element()
     }
@@ -141,10 +244,20 @@ impl Viewer for Opening {
 /// Dosyaya bakar, görüntüleyiciyi seçer ve hazırlar.
 pub(crate) fn prepare_viewer(path: &std::path::Path, cx: &mut App) -> (Box<dyn Viewer>, Prepared) {
     let probe = Probe::read(path);
-    let mut viewer = pick(&probe);
+    let mut viewer = pick_for(&probe, cx);
     log::debug!("look: {} → {}", path.display(), viewer.name());
     let prepared = viewer.prepare(&probe, cx);
     (viewer, prepared)
+}
+
+/// Opens the shown file the way a double click in the list does (the bar's Open, Enter, a video that cannot be played here).
+pub(crate) fn open_as_usual(p: PathBuf) {
+    rf_win::sta::run(move |_| {
+        crate::open_rules_page::follow_file();
+        if let Err(e) = rf_win::openrules::open(&p) {
+            log::warn!("look open: {e:#}");
+        }
+    });
 }
 
 impl LookWindow {
@@ -158,15 +271,23 @@ impl LookWindow {
     ) -> Self {
         let mut subs = vec![cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active() {
+                this.was_active = true;
+                // (as the main window does, issue 6684: with a Ctrl taken for held Esc came as Ctrl+Esc and closed nothing, and a
+                // viewer's letter keys did nothing either)
+                rf_win::keys::let_go_of_stale_modifiers();
                 // tıklanınca ya da öne gelince tuşlar (Esc, Boşluk, F11…) bu pencereye gelsin
                 window.focus(&this.focus, cx);
                 return;
             }
-            if this.pinned {
+            if !this.pinned && cx.global::<LookSettings>().look_close_on_lost_focus {
+                window.remove_window();
                 return;
             }
-            if cx.global::<LookSettings>().look_close_on_lost_focus {
-                window.remove_window();
+            // A pinned preview (or one set to stay open on deactivation) still drops its open menu
+            // when another window takes focus.
+            if this.more_open {
+                this.more_open = false;
+                cx.notify();
             }
         })];
         // Windows' light / dark switch: the tooltips and the other toolkit widgets follow it (issue 954)
@@ -196,29 +317,35 @@ impl LookWindow {
             window.focus(&focus, cx);
         }
         let hwnd = hwnd_of(window);
-        // Opened without the keyboard ("focus on open" off), the window is never active, so it never stops being active either and
-        // "close when another window is activated" did nothing (issue 235). Until it has been in front once, the window that was in
-        // front when it opened (the file manager) is watched instead: another one coming forward closes it.
-        if !cx.global::<LookSettings>().look_focus_on_open {
-            let opener = rf_win::window::foreground();
+        let was_active = window.is_window_active();
+        // Opened without the keyboard ("focus on open" off, issue 235), or if Windows refused to
+        // activate the preview even with "focus on open" on (issue 4445), the window is never
+        // active so observe_window_activation never fires deactivation. Until it has been in front
+        // once, watch the window that was in front when it opened (the file manager) so another
+        // window coming forward still closes it.
+        let opener = rf_win::window::foreground();
+        if !was_active && opener != 0 && opener != hwnd {
             cx.spawn_in(window, async move |this, cx| {
                 loop {
                     cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
                     let front = rf_win::window::foreground();
-                    if front == hwnd {
-                        // in front once: the activation observer above takes over
-                        return;
-                    }
-                    let gone = front != 0 && front != opener;
-                    let close = this
-                        .update(cx, |this, cx| gone && !this.pinned && cx.global::<LookSettings>().look_close_on_lost_focus)
-                        .unwrap_or(false);
-                    if this.upgrade().is_none() {
-                        return;
-                    }
-                    if close {
-                        let _ = cx.update(|window, _| window.remove_window());
-                        return;
+                    let step = this.update(cx, |this, cx| {
+                        opener_watch_step(
+                            front,
+                            hwnd,
+                            opener,
+                            this.was_active,
+                            this.pinned,
+                            cx.global::<LookSettings>().look_close_on_lost_focus,
+                        )
+                    });
+                    match step {
+                        Ok(OpenerWatch::Close) => {
+                            let _ = cx.update(|window, _| window.remove_window());
+                            return;
+                        }
+                        Ok(OpenerWatch::HandOff) | Err(_) => return,
+                        Ok(OpenerWatch::KeepWatching) => {}
                     }
                 }
             })
@@ -227,22 +354,28 @@ impl LookWindow {
         let title = file_title(&path);
         let mut v = Self {
             path,
+            other: None,
             title,
             pinned: false,
             topmost,
+            was_active,
             overlay_titlebar: false,
             chrome_shown: false,
             more_open: false,
+            more_bottom: Default::default(),
             busy: false,
             drag_by_body: true,
             drag_from: None,
             hwnd,
             load_gen: 0,
+            fade_gen: 0,
+            last_load: None,
             _watch: None,
             _watch_task: None,
             focus,
             _hide: None,
             _loading: None,
+            _load_abort: None,
             _subs: subs,
             viewer,
             programmatic: (0.0, 0.0),
@@ -259,7 +392,15 @@ impl LookWindow {
     fn reload_viewer(&mut self, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.viewer.cleanup();
         self._loading = None;
+        self._load_abort = None;
         self.busy = false;
+        // two files: the comparison reads them off the UI thread itself, wherever they are
+        if let Some(other) = &self.other {
+            let (viewer, prepared) = super::viewers::compare::open(&self.path, other, cx);
+            self.viewer = viewer;
+            self.apply(prepared, resize, window, cx);
+            return;
+        }
         if rf_win::drives::slow_to_read(&self.path) {
             self.load_in_background(resize, window, cx);
             return;
@@ -280,6 +421,8 @@ impl LookWindow {
         window.set_window_title(&self.title);
         cx.notify();
         let path = self.path.clone();
+        // (the one before, if any, is let go: its reads stop)
+        self._load_abort = Some(LoadAbort::new(path.clone()));
         self._loading = Some(cx.spawn_in(window, async move |this, cx| {
             let (mut viewer, probe) = load_viewer(path, cx).await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -300,7 +443,9 @@ impl LookWindow {
         // a size the user chose stays exactly as it is (re-applying it would lose the few pixels
         // between the window's reported size and its frame)
         let keep_user_size = self.user_size.is_some() && prepared.resizable;
-        if resize && !window.is_fullscreen() && !keep_user_size {
+        let mut draw_after_resize = false;
+        // Fitting the next file would resize the maximized window itself (issue 2002).
+        if resize && !window.is_fullscreen() && !window.is_maximized() && !keep_user_size {
             let b = window.bounds();
             let cur = (f32::from(b.size.width), f32::from(b.size.height));
             // (a size the user dragged to is recorded by the bounds observer, see `new`)
@@ -316,27 +461,55 @@ impl LookWindow {
                 Some((r, _)) => Rect { x: r[0] as f32 / scale, y: r[1] as f32 / scale, w: (r[2] - r[0]) as f32 / scale, h: (r[3] - r[1]) as f32 / scale },
                 None => Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: cur.0, h: cur.1 },
             };
-            let r = geometry::relocate(old, size, work);
+            // (the size is the client area's: the window's own frame is added, see `outer_for_client`)
+            let r = geometry::relocate(old, geometry::outer_for_client(size, old, cur), work);
             self.resizing_until = Some(std::time::Instant::now() + Duration::from_millis(400));
             // Not from inside this update: SetWindowPos delivers the new size at once, while the
             // app is still borrowed, and GPUI drops it ("handling resize: RefCell already
             // borrowed"); the window then grows but the content stays at the old size. A task runs
             // after the update, when the size change reaches GPUI normally.
             let (hwnd, rect, scale) = (self.hwnd, [r.x, r.y, r.w, r.h], window.scale_factor());
-            cx.spawn(async move |_, _| rf_win::look::win::set_rect(hwnd, rect, scale)).detach();
+            // The next file is drawn only once the window has its size (issue 1949: the picture
+            // was drawn at the old size and the window took the new size a frame later, so
+            // stepping through pictures of different sizes made each one jump). The frame on
+            // the screen stays until the task below has placed the window and asks for the
+            // draw. A size that does not change draws at once, as before.
+            draw_after_resize = size_changes(cur, size);
+            let next_gen = self.load_gen + 1;
+            cx.spawn_in(window, async move |this, cx| {
+                rf_win::look::win::set_rect(hwnd, rect, scale);
+                if draw_after_resize {
+                    // (a newer file stepped to meanwhile draws after its own resize, not this one)
+                    let _ = this.update(cx, |this, cx| {
+                        if this.load_gen == next_gen {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
             self.programmatic = size;
         }
         self.title = prepared.title.into();
-        self.load(window, cx);
+        self.load(window, cx, !draw_after_resize);
     }
 
     /// Yeni dosyayı gösterir (aynı pencerede).
-    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `draw_now` is false while the window is being fitted to this file: the draw is asked
+    /// for by the resize task in `apply`, once the window has the new size (issue 1949).
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>, draw_now: bool) {
         window.set_window_title(&self.title);
         self.more_open = false;
         self.load_gen += 1;
+        let now = std::time::Instant::now();
+        if !self.last_load.is_some_and(|t| now.duration_since(t) < STEPPING) {
+            self.fade_gen += 1;
+        }
+        self.last_load = Some(now);
         self.watch(window, cx);
-        cx.notify();
+        if draw_now {
+            cx.notify();
+        }
     }
 
     /// Ayar açıksa dosya değişince yeniden yükler (klasör izlenir, dosyanın zamanı ve boyutu karşılaştırılır).
@@ -374,6 +547,19 @@ impl LookWindow {
 
     pub(crate) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.path = path;
+        self.other = None;
+        // Another picture in the same window keeps the window as it is: stepping through a folder resized (and re-centred) it on every
+        // file, so the full screen the user had shrank to the size of the next picture.
+        // WHY A SETTING (issue 4759): a PDF then leaves its narrow window to the workbook after it. With it on the window takes each
+        // file's size; a maximized window and a size the user dragged to are kept all the same (`apply`).
+        let fit = cx.global::<LookSettings>().look_fit_each_file;
+        self.reload_viewer(fit, window, cx);
+    }
+
+    /// Shows two files side by side; the next `set_path` goes back to one.
+    pub(crate) fn set_pair(&mut self, left: PathBuf, right: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.path = left;
+        self.other = Some(right);
         self.reload_viewer(true, window, cx);
     }
 
@@ -428,14 +614,40 @@ impl LookWindow {
         }));
     }
 
+    /// Delete in the preview: one file shown, opened from rustyfiles' list (not two compared, nor a file of Explorer's: the
+    /// system-wide preview has no list of ours to delete from).
+    fn delete_shown(&self, permanently: bool, cx: &mut App) {
+        if self.other.is_some() || !super::system::from_app(cx) {
+            return;
+        }
+        crate::look::app::delete(self.path.clone(), permanently);
+    }
+
+    /// A plain key that is not the window's own: Q closes the preview, the others are the viewer's. It comes from this window's keyboard
+    /// or from the list (`Msg::Key`).
+    pub(crate) fn viewer_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if key == "q" {
+            window.remove_window();
+        } else if self.viewer.keys(cx).contains(&key) && self.viewer.on_key(key, &Modifiers::default(), window, cx) {
+            cx.notify();
+        }
+    }
+
+    /// The keys the list is to pass on while it has the keyboard: the viewer's and Q. Only when that is switched on, and only for a
+    /// viewer with keys of its own: the letters otherwise look for a name in the list.
+    fn keys_for_list(&self, cx: &App) -> Vec<&'static str> {
+        if !cx.global::<LookSettings>().look_keys_from_list {
+            return Vec::new();
+        }
+        let mut keys = self.viewer.keys(cx);
+        if !keys.is_empty() {
+            keys.push("q");
+        }
+        keys
+    }
+
     fn open_file(&self) {
-        let p = self.path.clone();
-        rf_win::sta::run(move |_| {
-            crate::open_rules_page::follow_file();
-            if let Err(e) = rf_win::openrules::open(&p) {
-                log::warn!("look open: {e:#}");
-            }
-        });
+        open_as_usual(self.path.clone());
     }
 
     /// Windows' share sheet for the shown file, over DirectLook's window (`rf_win::share`, issue 48).
@@ -454,10 +666,14 @@ impl LookWindow {
 
     fn drag_out(&self) {
         let items = vec![self.path.clone()];
-        let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        unsafe {
+        #[cfg(windows)]
+        let ui_thread = unsafe {
+            let tid = windows::Win32::System::Threading::GetCurrentThreadId();
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-        }
+            tid
+        };
+        #[cfg(not(windows))]
+        let ui_thread = 0u32;
         rf_win::sta::run_drag(move |owner| {
             if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("look drag: {e:#}");
@@ -478,31 +694,39 @@ impl LookWindow {
             .items_center()
             .justify_center()
             .rounded(theme::RADIUS_SM)
-            .when(active, |d| d.bg(p.selection))
-            .hover(|s| s.bg(p.hover))
-            .active(|s| s.bg(p.pressed))
+            // a switch that is on is filled with the accent colour and its symbol drawn in the colour made for it: the faint selection
+            // tone alone could not be told from off over a dark picture (#2382)
+            .when(active, |d| d.bg(p.accent))
+            .when(!active, |d| d.hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)))
             // The button lies on the bar's drag area, which is a caption to Windows. A press there that nobody stops goes to Windows'
             // own caption handling, which waits to see whether the window is being dragged and swallows the release: the click never
             // came (the always-on-top button could not be switched off). Stopped here, the press is the button's alone and the release
             // arrives; the rest of the bar still drags the window.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(Icon::new(icon).size(px(16.)))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(Icon::new(icon).size(icon::MD).when(active, |i| i.text_color(p.accent_text)))
+            // (a video plays in a window of its own over the content, which would cover the tooltip)
+            .tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::text(&tip, cx), cx))
     }
 
-    /// `width`: the window's width (logical px), which the bar's own content must stay within.
-    fn render_bar(&mut self, p: &Palette, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_bar(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let show_reload = cx.global::<LookSettings>().look_show_reload;
         let run_tip: SharedString = if self.is_executable() { t!("Çalıştır").into() } else { t!("Aç").into() };
-        let overlay = self.overlay_titlebar;
         let buttons = h_flex()
             .gap_0p5()
             .items_center()
-            .child(self.button("look-pin", if self.pinned { L::PinOff } else { L::Pin }, t!("Sabitle").into(), self.pinned, p).on_click(
-                cx.listener(|_, _, _, cx| {
-                    cx.defer(super::LookManager::pin_current);
-                }),
-            ))
+            .child(
+                self.button(
+                    "look-pin",
+                    if self.pinned { L::PinOff } else { L::Pin },
+                    if self.pinned { t!("Sabitlemeyi kaldır") } else { t!("Sabitle") }.into(),
+                    self.pinned,
+                    p,
+                )
+                .on_click(cx.listener(|_, _, window, cx| {
+                    let handle = window.window_handle();
+                    cx.defer(move |cx| super::LookManager::toggle_pin(handle, cx));
+                })),
+            )
             .child(self.button("look-top", L::Layers, t!("Üstte tut").into(), self.topmost, p).on_click(cx.listener(|v, _, _, cx| {
                 let on = !v.topmost;
                 v.set_topmost(on, cx);
@@ -514,9 +738,13 @@ impl LookWindow {
                     });
                 }
             })))
-            .child(self.button("look-share", L::Share, t!("Paylaş").into(), false, p).on_click(cx.listener(|v, _, window, cx| v.share(window, cx))))
+            // (Windows' share sheet: Linux has none, and the button did nothing there)
+            .children((!cfg!(target_os = "linux")).then(|| {
+                self.button("look-share", L::Share, t!("Paylaş").into(), false, p).on_click(cx.listener(|v, _, window, cx| v.share(window, cx)))
+            }))
+            // (the menu's "Open with" picture: the arrow out of a square looked the same as Open's, Discord thread 1578286199330836593)
             .child(
-                self.button("look-openwith", L::SquareArrowOutUpRight, t!("Birlikte aç").into(), false, p)
+                self.button("look-openwith", L::LayoutGrid, t!("Birlikte aç").into(), false, p)
                     .on_click(cx.listener(|v, _, _, _| v.open_with())),
             )
             .child(self.button("look-open", L::ExternalLink, run_tip, false, p).on_click(cx.listener(|v, _, window, _| {
@@ -532,37 +760,31 @@ impl LookWindow {
                 v.more_open = !v.more_open;
                 cx.notify();
             })));
-        TitleBar::new()
-            .h(theme::TITLEBAR_H)
-            .bg(if overlay { hsla(0., 0., 0., 0.55) } else { p.titlebar_bg })
-            .border_color(gpui_kit::transparent_black())
-            .when(overlay, |b| b.text_color(white()))
-            .child(
+        // The name gives way to both sets of buttons, including a Linux layout
+        // with controls at either end of the bar.
+        let content = h_flex()
+            .id("look-bar")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap(space::SM)
+            .pr(space::XS)
+            .overflow_hidden()
+            .child(typography::CAPTION.apply(
                 h_flex()
-                    .id("look-bar")
                     .flex_1()
                     .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    // a long name gives way: it is cut with "…", and the buttons and the window's own controls keep their place. The
-                    // toolkit's bar row does not shrink below what is in it, so this row is held to the room left of the controls (the
-                    // bar's 12 px of padding and three 34 px controls)
-                    .max_w(px((width - 12.0 - 3.0 * 34.0 - 4.0).max(120.0)))
                     .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .gap_2()
-                            .items_center()
-                            .text_xs()
-                            .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(px(14.)).flex_shrink_0()))
-                            .child(div().flex_1().min_w_0().truncate().child(self.title.clone())),
-                    )
-                    .child(buttons.flex_shrink_0()),
-            )
+                    .gap(space::SM)
+                    .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(icon::SM)))
+                    .child(crate::rtl::cut_name(div().flex_1().min_w_0().truncate(), self.title.clone())),
+            ))
+            .child(buttons.flex_shrink_0());
+        let mut bar = p.title_bar(theme::TITLEBAR_H, content);
+        if self.overlay_titlebar {
+            bar.surface = rf_ui::title_bar::Surface::Overlay;
+        }
+        bar.into_any_element()
     }
 
     fn render_more(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -570,14 +792,26 @@ impl LookWindow {
         let item = |id: &'static str, label: &'static str| {
             div().id(id).px_3().py_1p5().rounded(theme::RADIUS_SM).text_sm().hover(|s| s.bg(p.hover)).child(label)
         };
-        v_flex()
+        let bottom = self.more_bottom.clone();
+        let measure = canvas(
+            move |b, window, _| {
+                if bottom.replace(b.bottom()) != b.bottom() {
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        );
+        let menu = v_flex()
+            .child(measure.absolute().inset_0())
             .absolute()
             .top(theme::TITLEBAR_H)
             .right(px(150.))
             .w(px(220.))
             .p_1()
-            // a press on the menu is not also a press on the content under it (a video would pause)
+            // a press inside the menu stays inside it instead of reaching the dismiss scrim or the content under it
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .bg(p.card_bg)
             .border_1()
             .border_color(p.border)
@@ -596,7 +830,7 @@ impl LookWindow {
                 cx.notify();
             })))
             // görüntüleyicinin kendi eylemleri
-            .children(self.viewer.more_menu().into_iter().enumerate().map(|(i, m)| {
+            .children(self.viewer.more_menu(cx).into_iter().enumerate().map(|(i, m)| {
                 let action = m.action.clone();
                 div()
                     .id(("more-viewer", i))
@@ -604,25 +838,46 @@ impl LookWindow {
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
                     .text_sm()
-                    .hover(|s| s.bg(p.hover))
+                    .text_color(if m.enabled { p.text } else { p.text_tertiary })
+                    .when(m.enabled, |d| {
+                        d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |v, _, window, cx| {
+                            v.more_open = false;
+                            action(window, cx);
+                            cx.notify();
+                        }))
+                    })
                     .child(m.label.clone())
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.more_open = false;
-                        action(window, cx);
-                        cx.notify();
-                    }))
-            }))
+            }));
+        let dismiss = |v: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+            v.more_open = false;
+            cx.stop_propagation();
+            cx.notify();
+        };
+        // A click anywhere outside the menu closes it without reaching the picture, video or title bar
+        // underneath (and occluding keeps the title bar's drag area from swallowing clicks on the bar).
+        div()
+            .id("look-more-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(dismiss))
+            .on_mouse_down(MouseButton::Right, cx.listener(dismiss))
+            .on_mouse_down(MouseButton::Middle, cx.listener(dismiss))
+            .child(menu)
     }
 
     /// Görüntüleyicinin içeriği; gövdeden sürükleme dosyayı dışarı sürükler.
-    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_content(&mut self, selection: rf_ui::selection::Selection, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.viewer.menu_reaches(if self.more_open { self.more_bottom.get() } else { px(0.) }, cx);
         let inner = self.viewer.render(window, cx);
         v_flex()
             .id("look-content")
             .size_full()
             // dosyayı pencereden sürükleyip bırakma (Explorer'a, masaüstüne…)
-            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, _| {
-                v.drag_from = (v.drag_by_body && ev.click_count == 1).then_some(ev.position);
+            .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, _| {
+                // a press on text that can be selected (Markdown, an e-mail) selects it: the drag is not the file's
+                let on_text = selection.is_selectable_at(ev.position, window);
+                v.drag_from = (v.drag_by_body && ev.click_count == 1 && !on_text).then_some(ev.position);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, _| v.drag_from = None))
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, _| {
@@ -638,6 +893,9 @@ impl LookWindow {
     }
 }
 
+/// Files shown closer together than this are a walk through the folder: the fade is not started again for each (see `fade_gen`).
+const STEPPING: Duration = Duration::from_millis(600);
+
 fn file_title(p: &std::path::Path) -> SharedString {
     let title = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
     crate::rtl::display_text(&title).into()
@@ -646,48 +904,89 @@ fn file_title(p: &std::path::Path) -> SharedString {
 impl Render for LookWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::trace::mark("pencere çizildi");
-        let p = Palette::for_window(window);
+        // (a pinned preview is not the one the list's keys go to)
+        if !self.pinned {
+            crate::look::app::tell_keys(self.keys_for_list(cx));
+        }
+        crate::preview::tips_frame(window, cx);
+        let p = Palette::for_window(window).on_material(super::backdrop(cx.global::<LookSettings>()), window);
         let overlay = self.overlay_titlebar;
         let show_bar = !overlay || self.chrome_shown || self.more_open;
-        let content = self.render_content(window, cx);
+        let selection = rf_ui::selection::Selection::for_window(window, cx).viewer();
+        let content = self.render_content(selection.clone(), window, cx);
         // geçiş: yeni içerik kısa bir solmayla gelir
         let content = if cx.global::<LookSettings>().look_transition {
             div()
                 .size_full()
                 .child(content)
-                .with_animation(("look-fade", self.load_gen), Animation::new(Duration::from_millis(140)), |d, t| d.opacity(t))
+                .with_animation(("look-fade", self.fade_gen), Animation::new(Duration::from_millis(140)), |d, t| d.opacity(t))
                 .into_any_element()
         } else {
             content
         };
-        let width = f32::from(window.viewport_size().width);
-        let bar = show_bar.then(|| self.render_bar(&p, width, cx).into_any_element());
+        let bar = show_bar.then(|| self.render_bar(&p, cx));
         let more = self.more_open.then(|| self.render_more(&p, cx).into_any_element());
         div()
             .id("look-root")
             // a press in the preview while Space is held: letting Space go does not close it (issue 404)
-            .capture_any_mouse_down(|_, _, _| rf_win::look::hook::pointer_in_preview())
+            .capture_any_mouse_down(|_, _, _| crate::look::app::pointer_used())
             .relative()
             .size_full()
             .track_focus(&self.focus)
             .text_color(p.text)
             .when(!overlay, |d| d.bg(p.window_bg))
             .when_some(cx.global::<LookSettings>().look_backdrop_color, |d, c| d.bg(rgb(c)))
+            // (the first child: it hears the wheel's press before everything else)
+            .children(rf_ui::wheel_pan::in_window(window, cx))
+            .child(selection.clone())
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, window, cx| v.pointer_moved(ev.position, window, cx)))
-            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(move |v, ev: &KeyDownEvent, window, cx| {
                 let k = ev.keystroke.key.as_str();
                 let m = &ev.keystroke.modifiers;
                 if m.control || m.alt || m.shift || m.platform {
-                    if v.viewer.on_key(k, m, window, cx) {
+                    let ctrl = m.control && !m.alt && !m.shift && !m.platform;
+                    if ctrl && k == "a" && v.viewer.name() == "email" {
+                        selection.select_document("dl-email-body".into(), window);
+                    } else if ctrl && k == "a" && matches!(v.viewer.name(), "markdown" | "document") {
+                        selection.select_document(rf_ui::text::DOCUMENT.into(), window);
+                    } else if v.viewer.on_key(k, m, window, cx) {
+                        if ctrl && k == "a" { selection.clear(window); }
                         cx.notify();
+                    } else if k == "delete" && m.shift && !m.control && !m.alt && !m.platform {
+                        v.delete_shown(true, cx);
+                    } else if k == "w" && m.control && !m.alt && !m.shift && !m.platform {
+                        // Ctrl+W closes what is being looked at, as in a browser or an image viewer (issue 2292)
+                        window.remove_window();
+                    } else if ctrl && matches!(k, "c" | "insert") {
+                        selection.copy(cx);
                     }
                     return;
                 }
+                match close_action(k, ev.is_held, v.more_open) {
+                    CloseAction::CloseMenu => {
+                        v.more_open = false;
+                        cx.notify();
+                        return;
+                    }
+                    CloseAction::CloseWindow => {
+                        window.remove_window();
+                        return;
+                    }
+                    CloseAction::Pass => {}
+                }
                 match k {
-                    "escape" | "space" => window.remove_window(),
                     "enter" => {
                         v.open_file();
                         window.remove_window();
+                    }
+                    // Delete: the shown file is deleted from the list it was opened from (the list asks, as its own Delete does), and
+                    // the next one is shown. A viewer that uses the key itself has it first.
+                    "delete" => {
+                        if v.viewer.on_key(k, m, window, cx) {
+                            cx.notify();
+                        } else {
+                            v.delete_shown(false, cx);
+                        }
                     }
                     "f11" => window.toggle_fullscreen(),
                     "f5" => v.reload(window, cx),
@@ -701,6 +1000,8 @@ impl Render for LookWindow {
                             crate::look::app::step(matches!(k, "right" | "down"));
                         }
                     }
+                    // (held down, a key is one press: play and pause would flicker)
+                    _ if !ev.is_held => v.viewer_key(k, window, cx),
                     _ => {}
                 }
             }))
@@ -723,12 +1024,33 @@ impl Render for LookWindow {
                 }
             })
             .when_some(more, |d, m| d.child(m))
+            // (a question asked over this window, such as whether a document's link to a program should open)
+            .children(crate::prompt::current(window, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR_AWAY_LOOKS, BarAway, should_reload};
+    use super::{BAR_AWAY_LOOKS, BarAway, CloseAction, OpenerWatch, close_action, closes, opener_watch_step, should_reload, size_changes};
+
+    #[test]
+    fn a_space_still_held_from_the_list_does_not_close_the_preview() {
+        assert!(closes("space", false), "pressed in the preview");
+        assert!(!closes("space", true), "held since the list: a click in the preview brought its repeats here");
+        assert!(closes("escape", false) && closes("escape", true));
+        assert!(!closes("enter", false) && !closes("a", false));
+    }
+
+    #[test]
+    fn escape_closes_the_open_more_menu_before_the_preview() {
+        assert_eq!(close_action("escape", false, true), CloseAction::CloseMenu);
+        assert_eq!(close_action("escape", true, true), CloseAction::CloseMenu);
+        assert_eq!(close_action("escape", false, false), CloseAction::CloseWindow);
+        assert_eq!(close_action("escape", true, false), CloseAction::Pass);
+        assert_eq!(close_action("space", false, true), CloseAction::CloseWindow);
+        assert_eq!(close_action("space", true, true), CloseAction::Pass);
+        assert_eq!(close_action("enter", false, true), CloseAction::Pass);
+    }
 
     #[test]
     fn the_bar_goes_after_the_pointer_was_away_a_few_looks_in_a_row() {
@@ -755,6 +1077,14 @@ mod tests {
     }
 
     #[test]
+    fn a_new_picture_size_is_seen_and_a_settling_frame_is_not() {
+        assert!(size_changes((800.0, 600.0), (600.0, 800.0)), "the next picture is taller than it is wide");
+        assert!(size_changes((800.0, 600.0), (800.0, 603.0)));
+        assert!(!size_changes((800.0, 600.0), (802.0, 598.0)), "the window settling on the size it was asked for");
+        assert!(!size_changes((800.0, 600.0), (800.0, 600.0)));
+    }
+
+    #[test]
     fn deleted_or_restored_file_always_reloads() {
         // dosya silindi: ayar kapalı olsa da Bilgi kartına geçilir
         assert!(should_reload(false, true, false, true));
@@ -765,5 +1095,19 @@ mod tests {
         assert!(should_reload(true, true, true, true));
         // klasörde başka bir dosya değişti
         assert!(!should_reload(true, true, true, false));
+    }
+
+    #[test]
+    fn opener_watcher_hands_off_after_activation_and_closes_if_unactivated_window_loses_opener() {
+        // Preview never activated; opener still in front -> keep watching.
+        assert_eq!(opener_watch_step(10, 20, 10, false, false, true), OpenerWatch::KeepWatching);
+        // Another app came forward while preview never got focus -> close it (issue 4445 / 235).
+        assert_eq!(opener_watch_step(30, 20, 10, false, false, true), OpenerWatch::Close);
+        // Pinned or close-on-lost-focus off -> never close.
+        assert_eq!(opener_watch_step(30, 20, 10, false, true, true), OpenerWatch::KeepWatching);
+        assert_eq!(opener_watch_step(30, 20, 10, false, false, false), OpenerWatch::KeepWatching);
+        // Preview became foreground (front == hwnd) or was already active once -> hand off to observe_window_activation.
+        assert_eq!(opener_watch_step(20, 20, 10, false, false, true), OpenerWatch::HandOff);
+        assert_eq!(opener_watch_step(30, 20, 10, true, false, true), OpenerWatch::HandOff);
     }
 }

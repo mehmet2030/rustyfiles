@@ -15,6 +15,9 @@ use rf_win::weather::Condition;
 
 /// Space between the island's edge and its first / last item.
 pub const SIDE_PAD: f32 = 8.0;
+/// The strip at the island's end that takes the drag of its width: the padding and a little of the last item. The padding alone was hard
+/// to get hold of beside the search, and the glass's round corners take some of it (issue 7201).
+pub const RESIZE_GRAB: f32 = SIDE_PAD + 4.0;
 /// The Windows logo button (a square).
 pub const LOGO: f32 = 32.0;
 /// Gap between the logo and the search field.
@@ -42,6 +45,8 @@ const WEATHER_CHAR: f32 = 8.5;
 /// What one character of the condition line under the temperature takes (11 px text). Words are wider than digits, and this is an
 /// estimate that errs on the wide side: the text is drawn on one line and cut with an ellipsis rather than ever run into the field.
 const WEATHER_SUB_CHAR: f32 = 6.4;
+/// What a full-width character takes in that line: an em of its 11 px.
+const WEATHER_SUB_WIDE_CHAR: f32 = 11.0;
 /// The least room the middle island is given (dock units) before the condition line may take any of the display, however few icons it
 /// holds at rest: below it the line goes first. With more icons the middle island's own width counts instead.
 pub const MIN_MIDDLE_ROOM: f32 = 320.0;
@@ -60,7 +65,11 @@ pub fn weather_width_lines(temp: &str, condition: Option<&str>) -> f32 {
 /// a condition line wider than the estimate is cut with an ellipsis inside it and never pushes into the search field.
 pub fn weather_text_width(temp: &str, condition: Option<&str>) -> f32 {
     let top = temp.chars().count() as f32 * WEATHER_CHAR;
-    let sub = condition.map_or(0.0, |c| c.chars().count() as f32 * WEATHER_SUB_CHAR);
+    // a Chinese or Japanese condition is drawn an em per character, wider than the Latin estimate (issue 3556)
+    let sub = condition.map_or(0.0, |c| {
+        let full = c.chars().filter(|&c| wide(c)).count();
+        full as f32 * WEATHER_SUB_WIDE_CHAR + (c.chars().count() - full) as f32 * WEATHER_SUB_CHAR
+    });
     top.max(sub)
 }
 
@@ -69,7 +78,7 @@ pub fn left_width(weather_text: Option<&str>) -> f32 {
     left_width_lines(weather_text, None)
 }
 
-/// [`left_width`] with the condition line under the temperature.
+/// The left island's width including the condition line under the temperature.
 pub fn left_width_lines(temp: Option<&str>, condition: Option<&str>) -> f32 {
     left_width_with(shown_search(rf_win::dock::monitors::Search::Field), temp, condition)
 }
@@ -84,6 +93,52 @@ pub fn left_width_with(search: Option<rf_win::dock::monitors::Search>, temp: Opt
         None => 0.0,
     };
     SIDE_PAD + LOGO + search_part + temp.map_or(0.0, |t| WEATHER_GAP + weather_width_lines(t, condition)) + SIDE_PAD
+}
+
+/// The space at the far end of the leading controls. In a shared island the app row already has its own inset (issue 1939).
+pub(super) fn left_trailing_pad(merged: bool) -> f32 {
+    if merged { 0.0 } else { SIDE_PAD }
+}
+
+/// Size, leading padding, and gap for Start / Search icon when merged into the app island (matching app icons).
+pub const MERGED_ICON: f32 = ICON_REST;
+pub const MERGED_PAD: f32 = rf_win::dock::layout::DOCK_PADDING;
+/// (the gap follows the "Space between icons" setting, as the apps' own does)
+pub fn merged_gap() -> f32 {
+    rf_win::dock::layout::icon_gap()
+}
+
+/// The leading row's length in dock units, both at startup and after its content changes (issue 1939).
+pub(super) fn left_length(home: bool, search: rf_win::dock::monitors::Search, vertical: bool, merged: bool, temp: Option<&str>, condition: Option<&str>) -> f32 {
+    if merged {
+        let shown = shown_search(search);
+        let show_logo = vertical || home || secondary_logo(shown);
+        let button = vertical || shown == Some(rf_win::dock::monitors::Search::Button);
+        let logo_part = if show_logo { MERGED_ICON } else { 0.0 };
+        let search_part = match shown {
+            Some(_) if button => (if show_logo { merged_gap() } else { 0.0 }) + MERGED_ICON,
+            Some(_) => (if show_logo { merged_gap() } else { 0.0 }) + SEARCH_W,
+            None => 0.0,
+        };
+        let weather_part = if vertical {
+            if temp.is_some() { WEATHER_GAP + 36.0 } else { 0.0 }
+        } else if home {
+            temp.map_or(0.0, |t| WEATHER_GAP + weather_width_lines(t, condition))
+        } else {
+            0.0
+        };
+        return MERGED_PAD + logo_part + search_part + weather_part;
+    }
+    let full = if vertical {
+        2.0 * SIDE_PAD + LOGO
+            + if shown_search(search).is_some() { LOGO_GAP + SEARCH_BUTTON } else { 0.0 }
+            + if temp.is_some() { WEATHER_GAP + 36.0 } else { 0.0 }
+    } else if home {
+        left_width_with(shown_search(search), temp, condition)
+    } else {
+        left_width_secondary(search)
+    };
+    full - SIDE_PAD + left_trailing_pad(merged)
 }
 
 /// The search setting as the dock process runs it (0 field, 1 icon, 2 hidden; set from the settings by the host).
@@ -117,6 +172,19 @@ pub fn search_for(mode: crate::settings::DockSearch, room: rf_win::dock::monitor
     }
 }
 
+/// The left island's dragged width (`Settings::dock_left_width`, 0: automatic) once the search goes from `from` to `to`: the room the user
+/// left after the search stays the same. The width was kept as it was, and an icon in place of the field left the field's room empty
+/// (issue 7201). `vertical`: on a side edge the field is a button too.
+pub fn dragged_width_for_search(width: f32, from: crate::settings::DockSearch, to: crate::settings::DockSearch, vertical: bool) -> f32 {
+    use crate::settings::DockSearch;
+    let part = |s| match s {
+        DockSearch::Field if !vertical => LOGO_GAP + SEARCH_W,
+        DockSearch::Field | DockSearch::Icon => LOGO_GAP + SEARCH_BUTTON,
+        DockSearch::Hidden => 0.0,
+    };
+    if width <= 0.0 { 0.0 } else { (width + part(to) - part(from)).max(0.0) }
+}
+
 /// The search shrunk to a button on a narrow secondary monitor: as big as the logo, with the search picture in it.
 pub const SEARCH_BUTTON: f32 = LOGO;
 
@@ -128,6 +196,14 @@ pub fn left_width_secondary(search: rf_win::dock::monitors::Search) -> f32 {
         Some(s) if !secondary_logo(shown) => width_without_logo(s),
         _ => left_width_with(shown, None, None),
     }
+}
+
+/// The width an island remembers as its last reported one after asking the host for `wanted`: the new one only when the host took
+/// it. An island is made before the host holds its dock (`make_islands` runs before `cx.set_global`), so that first width is dropped;
+/// remembering it anyway left the dock at the width guessed before the island existed, and the island never asked again because the
+/// two agreed (issue 2192: the Start island on the right edge stayed 276 units long instead of 88).
+pub fn remembered_width(reported: f32, wanted: f32, taken: bool) -> f32 {
+    if taken { wanted } else { reported }
 }
 
 /// "Start only on the main screen" (`Settings::dock_start_main_only`, issue 907), as the dock process runs it (set from the settings
@@ -184,14 +260,156 @@ pub const RIGHT_SEP_HEIGHT: f32 = 20.0;
 const CLOCK_CHAR: f32 = 7.0;
 /// The clock block is never narrower than a ten character date ("12.11.2026"), so 9:59 -> 10:00 does not move the island.
 const CLOCK_MIN_CHARS: usize = 10;
-/// Padding inside the clock block, so its click target is not tight around the digits.
+/// Padding inside the clock block, on each side of its text, so its click target is not tight around the digits.
 pub const CLOCK_PAD: f32 = 8.0;
 /// The clock block's height (its click target).
 pub const CLOCK_H: f32 = 36.0;
 
 pub fn clock_width(lines: &ClockLines) -> f32 {
-    let chars = lines.time.chars().count().max(lines.date.chars().count()).max(CLOCK_MIN_CHARS);
-    chars as f32 * CLOCK_CHAR + CLOCK_PAD
+    let widest = clock_chars(&lines.time).max(clock_chars(&lines.date)).max(CLOCK_MIN_CHARS as f32);
+    widest * CLOCK_CHAR + CLOCK_PAD
+}
+
+/// How many clock characters `text` takes. A Chinese, Japanese or Korean character is drawn a whole em wide, about as wide as the
+/// text is tall, where a digit is a little over half that: it counts as [`WIDE_CHAR`] digits. Issue 4019: a Chinese date
+/// ("2026/12/19 周六") was measured as thirteen digits, so its weekday did not fit and its last character wrapped under the clock.
+fn clock_chars(text: &str) -> f32 {
+    text.chars().map(|c| if wide(c) { WIDE_CHAR } else { 1.0 }).sum()
+}
+
+/// What a full-width character takes, in [`CLOCK_CHAR`]s: an em of 12 px against 7 px.
+const WIDE_CHAR: f32 = CLOCK_DATE_SIZE / CLOCK_CHAR;
+
+/// Whether `c` is drawn full-width (East Asian wide and full-width ranges: Hangul Jamo, the CJK blocks with kana and Hangul
+/// syllables, compatibility ideographs and forms, full-width forms, and the supplementary ideograph planes).
+fn wide(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFD)
+}
+
+/// The time line's font size in the horizontal clock (dock units): the date takes 12.
+pub const CLOCK_TIME_SIZE: f32 = 13.0;
+/// The date line's font size in the horizontal clock (dock units).
+pub const CLOCK_DATE_SIZE: f32 = 12.0;
+/// Line heights of the two clock lines in the horizontal clock (dock units).
+pub const CLOCK_TIME_LINE: f32 = 16.0;
+pub const CLOCK_DATE_LINE: f32 = 15.0;
+/// What one character of the time line takes at [`CLOCK_TIME_SIZE`] (the 13 px line is wider than the 12 px one [`CLOCK_CHAR`]
+/// measures, in the same proportion).
+const CLOCK_TIME_CHAR: f32 = CLOCK_CHAR * CLOCK_TIME_SIZE / CLOCK_DATE_SIZE;
+/// The vertical clock's lines never shrink below this share of the horizontal sizes: smaller stops being a clock you can read at a
+/// glance, and the island would rather keep its width than lose the digits (issue 1932).
+const CLOCK_VERT_MIN_SCALE: f32 = 0.55;
+/// The vertical clock's lines never exceed the horizontal clock's sizes.
+const CLOCK_VERT_MAX_SCALE: f32 = 1.0;
+
+/// One line of the vertical (right-edge) clock: its text and whether it is a time line (the larger, primary colour) or a date line
+/// (the smaller, secondary one). Issue 1932: on the right edge the island is a narrow column, so the horizontal two lines do not
+/// fit whole and the toolkit wraps them mid-token (`10:34:` / `32 am`). The vertical clock breaks each line at its own separators
+/// instead: the time at its seconds and at the AM/PM word, the date at its year.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerticalLine {
+    pub text: String,
+    pub time: bool,
+}
+
+/// Splits `text` at any of `seps`, keeping each separator with the piece after it for rejoining, and packs the pieces onto lines
+/// no wider than `room` (dock units at the horizontal clock's sizes): a piece goes on the current line when it fits there whole,
+/// else it starts a line of its own. A single piece wider than `room` stays whole on its own line (the caller shrinks it, see
+/// [`vertical_scale`]); digits are never broken inside. Joining a line's pieces with their separators gives the text back.
+fn pack(text: &str, seps: &[char], time: bool, room: f32) -> Vec<VerticalLine> {
+    let char_w = if time { CLOCK_TIME_CHAR } else { CLOCK_CHAR };
+    // (separator before the piece, piece)
+    let mut pieces: Vec<(String, String)> = Vec::new();
+    let (mut sep, mut piece) = (String::new(), String::new());
+    for c in text.chars() {
+        if seps.contains(&c) && !piece.is_empty() {
+            pieces.push((std::mem::take(&mut sep), std::mem::take(&mut piece)));
+            sep.push(c);
+        } else {
+            piece.push(c);
+        }
+    }
+    if !piece.is_empty() {
+        pieces.push((sep, piece));
+    }
+    let mut lines: Vec<VerticalLine> = Vec::new();
+    let mut cur = String::new();
+    for (sep, piece) in pieces {
+        let joined = if cur.is_empty() { piece.clone() } else { format!("{cur}{sep}{piece}") };
+        if cur.is_empty() || clock_chars(&joined) * char_w <= room {
+            cur = joined;
+        } else {
+            lines.push(VerticalLine { text: std::mem::take(&mut cur), time });
+            cur = piece;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(VerticalLine { text: cur, time });
+    }
+    if lines.is_empty() {
+        lines.push(VerticalLine { text: text.to_string(), time });
+    }
+    lines
+}
+
+/// The vertical clock's lines for `lines` in a column `room` dock units wide (issue 1932): the time above the date, each broken
+/// at its own separators so nothing wraps mid-token. `10:35:27 am` / `11/12/2026` in a 64-wide column is `10:35:27`, `am`, `11/12`,
+/// `2026`; in a 40-wide one it is `10:35`, `27 am`, `11/12`, `2026` (the pieces pack back together where they fit). A column too
+/// narrow for even the two-line groups would shatter a text into one token per line (`3`, `32`, `AM`, `12`, `18`, `2026`); there
+/// (issue 3672) the text is packed again at the readable floor instead, which rejoins the pieces into the compact lines a
+/// shrunken font then fits whole (`3:32`, `AM`, `12/18`, `2026`).
+pub fn vertical_lines(lines: &ClockLines, room: f32) -> Vec<VerticalLine> {
+    let mut out = recompacted(&lines.time, &[' ', ':', '.'], true, room);
+    // (a clock without its date, `dock_clock_hide_date`, is the time's lines alone)
+    if !lines.date.is_empty() {
+        out.extend(recompacted(&lines.date, &[' ', '/', '.', '-'], false, room));
+    }
+    out
+}
+
+/// One text's vertical lines: the full-size pack, unless it shatters the text into more than the clock's two-line groups and
+/// packing at [`CLOCK_VERT_MIN_SCALE`] rejoins it into fewer — the shrunken font draws those whole, where the full-size one
+/// would wrap them mid-token (issue 3672).
+fn recompacted(text: &str, seps: &[char], time: bool, room: f32) -> Vec<VerticalLine> {
+    let at_full = pack(text, seps, time, room);
+    if at_full.len() <= 2 {
+        return at_full;
+    }
+    // the floor-scaled pack: the same room measured in the shrunken font's wider-per-column characters
+    let at_floor = pack(text, seps, time, room / CLOCK_VERT_MIN_SCALE);
+    if at_floor.len() < at_full.len() { at_floor } else { at_full }
+}
+
+/// The share of the horizontal clock's font sizes the vertical clock is drawn at in a column `room` wide: 1 when every packed
+/// line fits whole, less when one piece alone is wider than the column (an unseparated pattern), never below
+/// [`CLOCK_VERT_MIN_SCALE`] (issue 1932).
+pub fn vertical_scale(lines: &ClockLines, room: f32) -> f32 {
+    let widest = vertical_lines(lines, room)
+        .iter()
+        .map(|l| clock_chars(&l.text) * if l.time { CLOCK_TIME_CHAR } else { CLOCK_CHAR })
+        .fold(0.0, f32::max);
+    if widest <= 0.0 || !room.is_finite() || room <= 0.0 {
+        return CLOCK_VERT_MAX_SCALE;
+    }
+    (room / widest).clamp(CLOCK_VERT_MIN_SCALE, CLOCK_VERT_MAX_SCALE)
+}
+
+/// The vertical clock block's height (dock units): its packed lines at [`vertical_scale`], the lengths the vertical right island
+/// is made of (issue 1932).
+pub fn vertical_height(lines: &ClockLines, room: f32) -> f32 {
+    let scale = vertical_scale(lines, room);
+    vertical_lines(lines, room)
+        .iter()
+        .map(|l| (if l.time { CLOCK_TIME_LINE } else { CLOCK_DATE_LINE }) * scale)
+        .sum()
+}
+
+/// The width the vertical clock's text may take inside a side island `side_height` units thick: the thickness minus the island's
+/// padding at both sides and the clock block's own padding (issue 1932).
+pub fn vertical_room(side_height: f32) -> f32 {
+    (side_height - 2.0 * SIDE_PAD - CLOCK_PAD).max(CLOCK_PAD)
 }
 
 /// The right island's width with its usual two buttons (network and volume): padding, two buttons, a separator between gaps, the
@@ -204,17 +422,44 @@ pub fn right_width(lines: &ClockLines) -> f32 {
 /// a gap between two of them and the separator between its gaps after them; with none there is no separator either, and the clock
 /// starts at the padding (or right after the tray strip, which ends with a separator of its own).
 pub fn right_width_for(lines: &ClockLines, buttons: usize) -> f32 {
-    SIDE_PAD + status_block(buttons) + clock_width(lines) + RIGHT_GAP + BUTTON + SIDE_PAD
+    right_width_with(lines, &vec![BUTTON; buttons])
+}
+
+/// As [`right_width_for`], with each of the island's own buttons as wide as `widths` says (the battery block's is wider).
+pub fn right_width_with(lines: &ClockLines, widths: &[f32]) -> f32 {
+    SIDE_PAD + status_block_of(widths) + clock_width(lines) + RIGHT_GAP + BUTTON + SIDE_PAD
+}
+
+/// The battery button's width with `dock_battery_block` (a horizontal dock): the block, 32 wide, with the same room at its sides as
+/// the other symbols have in their 32-wide buttons (7), so its hover plate does not end at the block's edges.
+pub const BATTERY_BLOCK_BUTTON: f32 = 46.0;
+
+/// The speed beside the network symbol (`dock_network_speed`): its two lines' text, their height and their arrows (dock units).
+pub const SPEED_SIZE: f32 = 10.0;
+pub const SPEED_LINE: f32 = 12.0;
+pub const SPEED_ARROW: f32 = 10.0;
+/// Between the network symbol and the speed.
+pub const SPEED_GAP: f32 = 6.0;
+
+/// The network button's width with a speed as wide as `widest` in it (a horizontal dock): the usual button, which has the symbol and
+/// the room at both sides, then the gap, the arrow, 2 units and the text.
+pub fn network_speed_button(widest: &str) -> f32 {
+    BUTTON + SPEED_GAP + SPEED_ARROW + 2.0 + (clock_chars(widest) * CLOCK_CHAR * SPEED_SIZE / CLOCK_DATE_SIZE).ceil()
 }
 
 /// The "Show desktop" strip at the right end of the primary monitor's right island (issue 127): its width, and what it adds to the
 /// island with the gap before it.
-pub const SHOW_DESKTOP_W: f32 = 10.0;
+pub const SHOW_DESKTOP_W: f32 = 2.0;
 pub const SHOW_DESKTOP_EXTRA: f32 = RIGHT_GAP + SHOW_DESKTOP_W;
 
 /// What `buttons` of the island's own buttons take, with the separator and its gaps after them. Nothing for none.
 pub fn status_block(buttons: usize) -> f32 {
-    if buttons == 0 { 0.0 } else { buttons as f32 * BUTTON + (buttons - 1) as f32 * RIGHT_GAP + RIGHT_SEP_GAP + SEPARATOR_WIDTH + RIGHT_SEP_GAP }
+    status_block_of(&vec![BUTTON; buttons])
+}
+
+/// As [`status_block`], with each button as wide as `widths` says.
+pub fn status_block_of(widths: &[f32]) -> f32 {
+    if widths.is_empty() { 0.0 } else { widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * RIGHT_GAP + RIGHT_SEP_GAP + SEPARATOR_WIDTH + RIGHT_SEP_GAP }
 }
 
 /// A secondary monitor's right island: the clock and, when there is room, the bell. The tray strip, the network and the volume buttons
@@ -223,11 +468,52 @@ pub fn right_width_secondary(clock_width: f32, bell: bool) -> f32 {
     SIDE_PAD + clock_width + if bell { RIGHT_GAP + BUTTON } else { 0.0 } + SIDE_PAD
 }
 
+/// The lengths along the edge of a secondary monitor's left and right island, with the search as `search` and with the bell or
+/// without (dock units). On the right edge the islands stand: the search is a button under the Start button and the clock is a
+/// block [`CLOCK_H`] high, whatever the words of the horizontal row take (issue 2192).
+pub fn secondary_lengths(vertical: bool, search: rf_win::dock::monitors::Search, clock_width: f32, bell: bool) -> (f32, f32) {
+    if !vertical {
+        return (left_width_secondary(search), right_width_secondary(clock_width, bell));
+    }
+    let button = if shown_search(search).is_some() { LOGO_GAP + SEARCH_BUTTON } else { 0.0 };
+    (2.0 * SIDE_PAD + LOGO + button, right_width_secondary(CLOCK_H, bell))
+}
+
 // ---- the middle island
 
 /// The middle island's width at rest for this many icons and separators (`rf_win` has the formula; icons at rest are 44 px).
 pub fn middle_width_at_rest(icons: usize, separators: usize) -> f32 {
     rf_win::dock::layout::middle_width(&vec![ICON_REST; icons], separators)
+}
+
+/// Fit the leading controls without starving the apps of all their room on a narrow monitor (issue 1939).
+/// A long row of idle pins can use at most two thirds of a constrained island; it is drawn smaller rather than overlapping apps.
+pub(super) fn leading_width(wanted: f32, apps: f32, room: f32) -> f32 {
+    let room = room.max(0.0);
+    wanted.max(0.0).min(room - apps.min(room / 3.0))
+}
+
+/// The leading row in screen coordinates, using the same length as drawing and hit testing.
+pub(super) fn leading_rect(glass: Rect, edge: rf_win::dock::layout::DockEdge, width: f32, unit: f32) -> Rect {
+    use rf_win::dock::layout::{edge_axes, edge_axes_back, px};
+    let r = edge_axes(glass, edge);
+    edge_axes_back(Rect::new(r.left, r.top, r.left + px(width, unit).clamp(0, r.width()), r.bottom), edge)
+}
+
+/// `glass` (screen coordinates) with its beginning along the edge `by` device px later, and never past its end.
+pub(super) fn begun_later(glass: Rect, edge: rf_win::dock::layout::DockEdge, by: i32) -> Rect {
+    use rf_win::dock::layout::{edge_axes, edge_axes_back};
+    let r = edge_axes(glass, edge);
+    edge_axes_back(Rect { left: (r.left + by).min(r.right), ..r }, edge)
+}
+
+/// Keep the leading row fixed while the app icons magnify or compact (issue 1939).
+pub(super) fn align_leading(mut frame: Frame) -> Frame {
+    for (x, _) in &mut frame.spans {
+        *x -= frame.left;
+    }
+    frame.left = 0.0;
+    frame
 }
 
 /// Where each slot lies at rest (`(x, width)` in logical px from the island's left edge, padding included) in an island that is
@@ -238,6 +524,35 @@ pub fn rest_layout(slots: &[Slot], width: f32) -> Vec<(f32, f32)> {
     magnify::fit(slots, &vec![ICON_REST; icons], width)
 }
 
+/// The task buttons of the One bar with window titles (dock units).
+pub const TASK_BTN_H: f32 = 38.0;
+pub const TASK_PIN_W: f32 = 40.0;
+pub const TASK_RUN_W: f32 = 168.0;
+/// Minimum button width to show icon + title; narrower buttons collapse to icon-only.
+pub const TASK_TITLE_MIN_W: f32 = 88.0;
+pub const TASK_ICON: f32 = 20.0;
+pub const TASK_PIN_ICON: f32 = 24.0;
+
+/// Each icon slot's task button width: a running app gets a `[icon | title]` button, a pin or a place a compact one.
+pub fn task_widths(slots: &[Slot], running_per_slot: &[bool]) -> Vec<f32> {
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| **s == Slot::Icon)
+        .map(|(ix, _)| if running_per_slot.get(ix).copied().unwrap_or(false) { TASK_RUN_W } else { TASK_PIN_W })
+        .collect()
+}
+
+/// The island's width at rest with task buttons: the same padding, gaps and separators as the icons'.
+pub fn task_width_at_rest(slots: &[Slot], running_per_slot: &[bool]) -> f32 {
+    rf_win::dock::layout::middle_width(&task_widths(slots, running_per_slot), slots.iter().filter(|s| **s == Slot::Separator).count())
+}
+
+/// Where each task button lies at rest in an island `width` wide; `magnify::fit` shrinks them in proportion when the room is short.
+pub fn task_rest_layout(slots: &[Slot], running_per_slot: &[bool], width: f32) -> Vec<(f32, f32)> {
+    magnify::fit(slots, &task_widths(slots, running_per_slot), width)
+}
+
 /// One picture of the middle island, in LOGICAL px in the window's own coordinates (the window is bigger than the glass: `margins`
 /// are the distances from its edges to the glass at rest, left, top, right, bottom).
 #[derive(Clone, Debug, PartialEq)]
@@ -246,7 +561,8 @@ pub struct DockPicture {
     pub glass: [f32; 4],
     /// Every slot: x, width (the icons stand on one baseline, the viewer places them from the bottom).
     pub items: Vec<(f32, f32)>,
-    /// The boxes (x, y, w, h) of the icons that stand out over the glass's top edge; they are the island's too, for the pointer.
+    /// The boxes (x, y, w, h) of the icons that stand out over the glass's top edge, and of the space between two such neighbours; they
+    /// are the island's too, for the pointer.
     pub out_of_glass: Vec<[f32; 4]>,
 }
 
@@ -256,13 +572,15 @@ pub fn picture(frame: &Frame, slots: &[Slot], margins: [f32; 4], baseline: f32) 
     let glass = [ml + frame.left, mt, frame.width, MIDDLE_HEIGHT];
     let items: Vec<(f32, f32)> = frame.spans.iter().map(|&(x, w)| (ml + x, w)).collect();
     let bottom = mt + MIDDLE_HEIGHT - baseline;
-    let out_of_glass = slots
-        .iter()
-        .zip(&items)
-        .filter(|(s, _)| **s == Slot::Icon)
-        .map(|(_, &(x, w))| [x, bottom - w, w, w])
-        .filter(|b| b[1] < mt)
-        .collect();
+    let icons = slots.iter().zip(&items).filter(|(s, _)| **s == Slot::Icon).map(|(_, &(x, w))| [x, bottom - w, w, w]);
+    // The space between two neighbours, up to the lower one's top. Without it a pointer going from one icon to the next above the glass
+    // left the window in the gap: the icons shrank, and grew again on the next icon. Nothing is added outside the outermost icons.
+    let between = icons.clone().zip(icons.clone().skip(1)).map(|(a, b)| {
+        let x = a[0] + a[2];
+        let h = a[3].min(b[3]);
+        [x, bottom - h, b[0] - x, h]
+    });
+    let out_of_glass = icons.chain(between).filter(|b| b[1] < mt).collect();
     DockPicture { glass, items, out_of_glass }
 }
 
@@ -291,8 +609,19 @@ pub fn logical(r: Rect, scale: f32) -> (f32, f32, f32, f32) {
 }
 
 /// How long the animation setting allows the magnification to come in and go out.
-pub fn hover_duration(animations: bool) -> u32 {
-    if animations { magnify::FADE_MS } else { 0 }
+pub fn hover_duration(animations: bool, speed: u8) -> u32 {
+    if animations { paced(magnify::FADE_MS, speed) } else { 0 }
+}
+
+/// How fast the dock's motions run, in percent (`Settings::dock_animation_speed`). A value the menu does not have, written into the
+/// file by hand, is kept within what still reads as a motion.
+pub fn animation_speed(settings: Option<&crate::settings::Settings>) -> u8 {
+    settings.map_or(100, |s| s.dock_animation_speed.clamp(25, 200))
+}
+
+/// How long a motion that usually takes `ms` takes at `speed` percent.
+pub fn paced(ms: u32, speed: u8) -> u32 {
+    ms * 100 / u32::from(speed.max(1))
 }
 
 /// How far the dock's springs swing past their target with "Canlı animasyonlar" on (`spring::Spring::new`'s bounce: about 14 % of
@@ -411,6 +740,50 @@ mod tests {
     use rf_win::dock::hover::slot_spans;
 
     #[test]
+    fn a_glass_that_begins_later_keeps_its_end_and_its_height() {
+        use rf_win::dock::layout::DockEdge;
+        let glass = Rect::new(800, 1980, 3480, 2088);
+        for edge in [DockEdge::Bottom, DockEdge::Top] {
+            assert_eq!(super::begun_later(glass, edge, 458), Rect::new(1258, 1980, 3480, 2088));
+            assert_eq!(super::begun_later(glass, edge, 0), glass);
+            assert_eq!(super::begun_later(glass, edge, 9000).width(), 0);
+        }
+        let side = Rect::new(5000, 300, 5108, 1900);
+        for edge in [DockEdge::Right, DockEdge::Left] {
+            assert_eq!(super::begun_later(side, edge, 100), Rect::new(5000, 400, 5108, 1900));
+        }
+    }
+
+    /// The islands are made before the host holds their dock, so the first width an island asks for is dropped. It must not be
+    /// remembered as sent: the next frame has to ask again with the width the vertical edge really needs (issue 2192).
+    #[test]
+    fn a_width_the_host_did_not_take_is_asked_for_again() {
+        // the Start island on the right edge: 88 units, not the 276 of the horizontal row it is not
+        assert_eq!(remembered_width(276.0, 88.0, false), 276.0);
+        assert_eq!(remembered_width(276.0, 88.0, true), 88.0);
+        // once taken, the same width is not asked for again
+        assert_eq!(remembered_width(88.0, 88.0, true), 88.0);
+    }
+
+    #[test]
+    fn task_buttons_are_compact_for_pins_and_wide_for_running_apps() {
+        let slots = [Slot::Icon, Slot::Icon, Slot::Separator, Slot::Icon];
+        let running = [false, true, false, false];
+        let width = task_width_at_rest(&slots, &running);
+        assert!((width - rf_win::dock::layout::middle_width(&[TASK_PIN_W, TASK_RUN_W, TASK_PIN_W], 1)).abs() < 0.01);
+        let spans = task_rest_layout(&slots, &running, width);
+        assert_eq!(spans.len(), 4);
+        assert!((spans[0].1 - TASK_PIN_W).abs() < 0.01);
+        assert!((spans[1].1 - TASK_RUN_W).abs() < 0.01);
+        assert!((spans[2].1 - SEPARATOR_WIDTH).abs() < 0.01);
+        assert!((spans[3].1 - TASK_PIN_W).abs() < 0.01);
+        // Crowded bar shrinks proportionally without overflowing
+        let tight = task_rest_layout(&slots, &running, 160.0);
+        let last = tight.last().unwrap();
+        assert!(last.0 + last.1 <= 160.0 + 0.01);
+    }
+
+    #[test]
     fn an_icon_sliding_by_parts_of_a_pixel_keeps_its_side_and_a_growing_one_never_shrinks() {
         let unit = 0.75 * 1.25; // a small dock at 125 %
         // the same size at every place: the side drawn never changes
@@ -425,6 +798,20 @@ mod tests {
             assert!(side >= last, "frame {i}: {side} after {last}");
             last = side;
         }
+    }
+
+    #[test]
+    fn a_dragged_width_keeps_its_free_room_when_the_search_changes() {
+        use crate::settings::DockSearch::{Field, Hidden, Icon};
+        let free = 100.0;
+        let with = |search| left_width_with(search, None, None) + free;
+        use rf_win::dock::monitors::Search;
+        let (field, icon, none) = (with(Some(Search::Field)), with(Some(Search::Button)), with(None));
+        assert_eq!(dragged_width_for_search(field, Field, Icon, false), icon);
+        assert_eq!(dragged_width_for_search(icon, Icon, Hidden, false), none);
+        assert_eq!(dragged_width_for_search(none, Hidden, Field, false), field);
+        assert_eq!(dragged_width_for_search(0.0, Hidden, Field, false), 0.0, "automatic stays automatic");
+        assert_eq!(dragged_width_for_search(200.0, Field, Icon, true), 200.0, "a side edge shows a button for both");
     }
 
     #[test]
@@ -444,6 +831,13 @@ mod tests {
         assert_eq!(right_width_secondary(c, true) - right_width_secondary(c, false), RIGHT_GAP + BUTTON);
     }
 
+    #[test]
+    fn the_show_desktop_strip_is_a_thin_sliver() {
+        // issue 3861: two units beside the bell and the gap before it is all the island grows by
+        assert_eq!(SHOW_DESKTOP_W, 2.0);
+        assert_eq!(SHOW_DESKTOP_EXTRA, RIGHT_GAP + 2.0);
+    }
+
     /// The most device px an icon is drawn at with the strongest magnification, at this dock unit.
     fn icon_request_px(scale: f32) -> u32 {
         rf_win::dock::iconpick::peak_px(scale, magnify::MAX_PEAK)
@@ -455,6 +849,50 @@ mod tests {
             v.insert(i, Slot::Separator);
         }
         v
+    }
+
+    #[test]
+    fn shared_start_and_apps_have_only_the_app_inset_between_them_on_both_edges() {
+        use rf_win::dock::{layout::DOCK_PADDING, monitors::Search};
+        let first_app = rest_layout(&[Slot::Icon], middle_width_at_rest(1, 0))[0].0;
+        for (vertical, search_width) in [(false, SEARCH_W), (true, MERGED_ICON)] {
+            let search_end = MERGED_PAD + MERGED_ICON + merged_gap() + search_width;
+            let shared = left_length(true, Search::Field, vertical, true, None, None);
+            assert_eq!(shared, search_end, "no space reserved beyond the rendered controls");
+            assert_eq!(shared + first_app - search_end, DOCK_PADDING);
+        }
+    }
+
+    #[test]
+    fn the_shared_vertical_row_reserves_room_for_weather_but_not_a_search_field() {
+        use rf_win::dock::monitors::Search;
+        let plain = left_length(true, Search::Field, true, true, None, None);
+        let with_weather = left_length(true, Search::Field, true, true, Some("18"), Some("Clear"));
+        assert_eq!(plain, left_length(false, Search::Button, true, true, None, None));
+        assert_eq!(with_weather - plain, WEATHER_GAP + 36.0);
+    }
+
+    #[test]
+    fn a_narrow_shared_island_leaves_room_for_apps_after_the_leading_row() {
+        assert_eq!(super::leading_width(280.0, 420.0, 700.0), 280.0);
+        assert_eq!(super::leading_width(680.0, 110.0, 450.0), 340.0);
+        assert_eq!(super::leading_width(680.0, 490.0, 450.0), 300.0);
+        assert_eq!(super::leading_width(280.0, 420.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn magnification_keeps_start_stationary_and_the_apps_after_it() {
+        let slots = [Slot::Icon, Slot::Icon, Slot::Separator, Slot::Icon];
+        let prefix = 170.0;
+        let rest_width = 195.0;
+        let rest = super::rest_layout(&slots, rest_width);
+        let grown = magnify::frame(&slots, &rest, rest_width, 54.0, 1.0, magnify::Strength::Full, rest_width + 30.0);
+        assert!(grown.left < 0.0);
+        let frame = super::align_leading(grown);
+        let pic = super::picture(&frame, &slots, [4.0 + prefix, 12.0, 4.0, 4.0], 12.0);
+        assert_eq!(pic.glass[0] - prefix, 4.0);
+        assert!(pic.items.iter().all(|&(x, w)| x >= 4.0 + prefix && x + w <= 4.0 + prefix + frame.width));
+        assert!(frame.width <= rest_width + 30.0);
     }
 
     #[test]
@@ -560,6 +998,12 @@ mod tests {
     }
 
     #[test]
+    fn a_full_width_condition_gets_a_full_width_column() {
+        // issue 3556: the line was cut with an ellipsis, a Chinese character being about 11 px wide
+        assert_eq!(weather_text_width("6°", Some("局部多云")), 4.0 * 11.0);
+    }
+
+    #[test]
     fn a_missed_refresh_keeps_the_reading_only_for_the_position_and_only_for_a_while() {
         use rf_win::weather::Outcome;
         let fresh = Some(Duration::from_secs(40 * 60));
@@ -584,6 +1028,121 @@ mod tests {
         // a long locale pattern widens it
         let long = ClockLines { time: "10:00:00 PM".into(), date: "12.11.2026".into() };
         assert!(right_width(&long) > right_width(&ten));
+    }
+
+    /// Issue 1932: the vertical clock breaks at separators, never inside digits; the pieces rejoin to each line whole, and a
+    /// column that fits the whole lines keeps the horizontal clock's two lines at the horizontal sizes.
+    #[test]
+    fn the_vertical_clock_breaks_at_separators_and_rejoins_whole() {
+        let us = ClockLines { time: "10:34:32 am".into(), date: "11/12/2026".into() };
+        // the reporter's machine at rest: a 72-thick island leaves 48 units of room
+        let room = vertical_room(72.0);
+        assert_eq!(room, 48.0);
+        let lines = vertical_lines(&us, room);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["10:34", "32 am", "11/12", "2026"], "{lines:?}");
+        // joining the time pieces (with whatever separator each break took) and the date pieces gives each line back
+        let joined = |time: bool| {
+            lines.iter().filter(|l| l.time == time).map(|l| l.text.clone()).collect::<Vec<_>>().join("|")
+        };
+        assert_eq!(joined(true).replace('|', ":"), "10:34:32 am", "the space before am is one of the breaks");
+        assert_eq!(joined(false).replace('|', "/"), "11/12/2026");
+        // a wider column keeps the time whole and drops only the AM/PM word and the year
+        let wide: Vec<String> = vertical_lines(&us, 64.0).iter().map(|l| l.text.clone()).collect();
+        assert_eq!(wide, ["10:34:32", "am", "11/12", "2026"]);
+        // a turkish date breaks at its dots the same way
+        let tr = ClockLines { time: "14:05:07".into(), date: "12.11.2026".into() };
+        let tr_lines: Vec<String> = vertical_lines(&tr, 48.0).iter().map(|l| l.text.clone()).collect();
+        assert_eq!(tr_lines, ["14:05", "07", "12.11", "2026"]);
+        // twelve-hour noon and a one-digit hour: the pieces still rejoin
+        let one = ClockLines { time: "9:05 PM".into(), date: "1/2/2026".into() };
+        assert_eq!(vertical_lines(&one, 48.0).iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["9:05", "PM", "1/2", "2026"]);
+    }
+
+    /// Issue 4019: a Chinese date with its weekday is measured with its two wide characters at their width, so it fits on its line.
+    #[test]
+    fn a_chinese_weekday_is_measured_at_its_width() {
+        let zh = ClockLines { time: "14:08:30".into(), date: "2026/12/19 周六".into() };
+        let ascii = ClockLines { time: "14:08:30".into(), date: "2026/12/19 xx".into() };
+        assert!(clock_width(&zh) > clock_width(&ascii));
+        // 11 narrow characters and two a whole 12 px em wide, plus the padding
+        assert!((clock_width(&zh) - (11.0 * CLOCK_CHAR + 2.0 * CLOCK_DATE_SIZE + CLOCK_PAD)).abs() < 0.01);
+        assert!(super::wide('周') && super::wide('한') && super::wide('ア') && !super::wide('9') && !super::wide('ş'));
+    }
+
+    /// Issue 3672: a column too narrow for the two-line groups no longer shatters the clock into one token per line; the text
+    /// packs again at the readable floor into the compact lines (`3:32` / `AM`, `12/18` / `2026`) that the shrunken font then
+    /// draws whole, and the computed scale keeps every line inside the column.
+    #[test]
+    fn a_narrow_column_packs_the_shattered_clock_compact_again() {
+        let us = ClockLines { time: "3:32 AM".into(), date: "12/18/2026".into() };
+        // the default 48-thick island leaves 24 units of room: the full-size pack is one token per line
+        let room = vertical_room(48.0);
+        assert_eq!(room, 24.0);
+        let lines = vertical_lines(&us, room);
+        assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["3:32", "AM", "12/18", "2026"], "{lines:?}");
+        // the font shrinks just enough for the widest line, never past the floor, and no line then wraps
+        let scale = vertical_scale(&us, room);
+        assert!(scale >= CLOCK_VERT_MIN_SCALE && scale < 1.0, "{scale}");
+        for l in &lines {
+            let w = l.text.chars().count() as f32 * if l.time { CLOCK_TIME_CHAR } else { CLOCK_CHAR };
+            assert!(w * scale <= room + 0.01, "{l:?} at {scale}");
+        }
+        // the height follows the compact lines at that scale
+        let want = (2.0 * CLOCK_TIME_LINE + 2.0 * CLOCK_DATE_LINE) * scale;
+        assert!((vertical_height(&us, room) - want).abs() < 0.01);
+        // where even the floor cannot rejoin anything (an unseparated pattern), the pack is as it was
+        let plain = ClockLines { time: "140507".into(), date: "20261112".into() };
+        assert_eq!(vertical_lines(&plain, 24.0).len(), 2);
+    }
+
+    /// A clock without its date is the time's lines alone, on the right edge too, and keeps the width it had with the date (the
+    /// island does not jump when the switch moves, nor at 9:59 to 10:00).
+    #[test]
+    fn a_clock_without_its_date_is_the_time_alone() {
+        let us = ClockLines { time: "9:51:23".into(), date: String::new() };
+        let texts: Vec<String> = vertical_lines(&us, 64.0).iter().map(|l| l.text.clone()).collect();
+        assert_eq!(texts, ["9:51:23"]);
+        assert_eq!(vertical_height(&us, 64.0), CLOCK_TIME_LINE);
+        let with_date = ClockLines { date: "2026-12-17".into(), ..us.clone() };
+        assert_eq!(clock_width(&us), clock_width(&with_date));
+        assert_eq!(clock_width(&us), clock_width(&ClockLines { time: "10:00:00".into(), date: String::new() }));
+    }
+
+    /// Issue 1932: an unseparated pattern stays whole and the clock shrinks to fit it, never below the readable floor; a
+    /// separated one at the usual thickness needs no shrinking.
+    #[test]
+    fn the_vertical_clock_shrinks_an_unseparated_line_and_no_other() {
+        let plain = ClockLines { time: "140507".into(), date: "20261112".into() };
+        let lines = vertical_lines(&plain, 48.0);
+        assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["140507", "20261112"], "whole, unbroken");
+        let scale = vertical_scale(&plain, 48.0);
+        assert!(scale < 1.0 && scale >= 0.55, "shrunk to fit, not past readability: {scale}");
+        // the height follows the packed lines at that scale, and every line at that scale fits the room
+        let height = vertical_height(&plain, 48.0);
+        let want = (CLOCK_TIME_LINE + CLOCK_DATE_LINE) * scale;
+        assert!((height - want).abs() < 0.01, "{height} vs {want}");
+        let us = ClockLines { time: "10:34:32 am".into(), date: "11/12/2026".into() };
+        assert_eq!(vertical_scale(&us, 48.0), 1.0, "the separated reporter's clock fits whole at the usual size");
+        assert_eq!(vertical_height(&us, 48.0), 2.0 * CLOCK_TIME_LINE + 2.0 * CLOCK_DATE_LINE);
+        // an empty line never divides by zero and keeps the full size
+        let empty = ClockLines { time: String::new(), date: String::new() };
+        assert_eq!(vertical_scale(&empty, 48.0), 1.0);
+        assert_eq!(vertical_room(30.0), CLOCK_PAD, "a thinner-than-padding island still leaves the padding");
+    }
+
+    /// On the right edge the side islands stand: a secondary monitor's are as long as Start over the search button, and the clock
+    /// block with the bell, whatever the horizontal row's widths are (issue 2192).
+    #[test]
+    fn a_vertical_secondary_dock_is_measured_along_its_edge() {
+        use rf_win::dock::monitors::Search;
+        let clock = clock_width(&ClockLines { time: "8:52 am".into(), date: "13/12/2026".into() });
+        // padding, Start, gap, search button, padding; padding, clock block, gap, bell, padding: a field has no room on this edge
+        assert_eq!(secondary_lengths(true, Search::Field, clock, true), (88.0, 88.0));
+        assert_eq!(secondary_lengths(true, Search::Button, clock, true), (88.0, 88.0));
+        assert_eq!(secondary_lengths(true, Search::Button, clock, false).1, 52.0);
+        // the horizontal dock is measured as before
+        assert_eq!(secondary_lengths(false, Search::Field, clock, true).1, right_width_secondary(clock, true));
     }
 
     #[test]
@@ -659,6 +1218,38 @@ mod tests {
         assert_eq!(to_device([10.0, 20.0, 30.0, 40.0], 1.5), [15.0, 30.0, 45.0, 60.0]);
     }
 
+    /// A pointer that goes from icon to icon above the glass stays on the dock all the way: in a gap it would leave the window, and the
+    /// icons would shrink and grow again at every step. Beyond the outermost icons that stand out nothing is taken.
+    #[test]
+    fn the_pointer_stays_on_the_dock_between_two_grown_icons() {
+        // (icons only, and with a separator among the icons the pointer passes)
+        for s in [slots(7, None), slots(7, Some(3))] {
+            let w = middle_width_at_rest(7, s.len() - 7);
+            let rest = rest_layout(&s, w);
+            let margins = [68.0, 28.0, 68.0, 28.0];
+            let (first, last) = (rest[2].0 + rest[2].1 / 2.0, rest[5].0 + rest[5].1 / 2.0);
+            // 5 px over the glass: under the tops of both icons when the pointer is half way between them
+            let y = margins[1] - 5.0;
+            for step in 0..=(last - first) as i32 {
+                let x = first + step as f32;
+                let f = magnify::frame(&s, &rest, w, x, 1.0, magnify::Strength::Full, w + 80.0);
+                let pic = picture(&f, &s, margins, 14.0);
+                let at = margins[0] + x;
+                assert!(
+                    pic.out_of_glass.iter().any(|b| b[0] <= at && at <= b[0] + b[2] && b[1] <= y && y <= b[1] + b[3]),
+                    "the pointer left the dock at {at}: {:?}",
+                    pic.out_of_glass
+                );
+                // the icons over the glass's top edge are the ones bigger than 72 - 14
+                let out: Vec<(f32, f32)> = pic.items.iter().copied().filter(|&(_, w)| w > 58.0).collect();
+                let left = pic.out_of_glass.iter().map(|b| b[0]).fold(f32::INFINITY, f32::min);
+                let right = pic.out_of_glass.iter().map(|b| b[0] + b[2]).fold(0.0, f32::max);
+                assert!((left - out[0].0).abs() < 0.01, "nothing left of the first icon that stands out");
+                assert!((right - out[out.len() - 1].0 - out[out.len() - 1].1).abs() < 0.01, "nothing right of the last one");
+            }
+        }
+    }
+
     #[test]
     fn device_pixels_become_logical_ones() {
         let r = Rect::from_xywh(300, 900, 150, 108);
@@ -669,8 +1260,17 @@ mod tests {
 
     #[test]
     fn the_animation_setting_turns_the_grow_into_a_jump() {
-        assert_eq!(hover_duration(true), 160);
-        assert_eq!(hover_duration(false), 0);
+        assert_eq!(hover_duration(true, 100), 160);
+        assert_eq!(hover_duration(false, 100), 0);
+        // the animation speed: half as fast takes twice as long, and with the animations off there is still no motion
+        assert_eq!(hover_duration(true, 50), 320);
+        assert_eq!(hover_duration(true, 200), 80);
+        assert_eq!(hover_duration(false, 50), 0);
+        // the usual speed unless the user chose another, and a value written by hand stays a motion
+        let at = |v: u8| crate::settings::Settings { dock_animation_speed: v, ..Default::default() };
+        assert_eq!(animation_speed(None), 100);
+        assert_eq!(animation_speed(Some(&Default::default())), 100);
+        assert_eq!([0, 35, 255].map(|v| animation_speed(Some(&at(v)))), [25, 35, 200]);
     }
 
     #[test]

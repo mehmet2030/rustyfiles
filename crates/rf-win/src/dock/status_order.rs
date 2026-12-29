@@ -25,6 +25,10 @@ pub enum Status {
     Volume,
     /// The battery (issue 149): there only on a machine that has one.
     Battery,
+    /// The IME's mode by its symbol (あ/A, 中/英, 가/A), a click turns it on or off: while the window in front types through an IME.
+    /// Not a button of its own in the settings: it goes with the input language ([`Status::Language`]: shown, hidden and moved with
+    /// it, directly before it, as on Windows' taskbar: [`drawn`]), so it is not in [`Status::ALL`] nor in the saved lists.
+    ImeMode,
 }
 
 impl Status {
@@ -41,6 +45,7 @@ impl Status {
             Status::Network => "network",
             Status::Volume => "volume",
             Status::Battery => "battery",
+            Status::ImeMode => "ime-mode",
         }
     }
 
@@ -75,6 +80,26 @@ pub fn shown(saved: &[String], hidden: &[String], removable: bool, languages: bo
         .collect()
 }
 
+/// What the island draws: [`shown`], and the IME's mode directly before the input language while the window in front types through
+/// an IME (`mode`).
+///
+/// WHY THE TWO TOGETHER, AND THE MODE ALSO WITHOUT A SECOND INPUT METHOD (Windows 11's taskbar, looked at with the IMEs Mozkey, Google
+/// Japanese Input, Microsoft IME and Meltype, and with US English added): the taskbar has the mode's symbol and, after it, one button
+/// for the input methods, which shows the IME in use by its icon or a keyboard's language by its short name ("ENG") and lists them
+/// all; the symbol is there only while the window types through an IME. With a single input method there is nothing to list, and the
+/// symbol stands alone where the pair would.
+pub fn drawn(saved: &[String], hidden: &[String], removable: bool, languages: bool, mode: bool, battery: bool) -> Vec<Status> {
+    let mut out = shown(saved, hidden, removable, languages || mode, battery);
+    if let Some(at) = out.iter().position(|s| *s == Status::Language) {
+        match (mode, languages) {
+            (true, true) => out.insert(at, Status::ImeMode),
+            (true, false) => out[at] = Status::ImeMode,
+            (false, _) => {}
+        }
+    }
+    out
+}
+
 /// The order to save after `which` was moved one place earlier (`by` -1) or later (+1). At an end it stays where it is.
 pub fn moved(saved: &[String], which: Status, by: i32) -> Vec<String> {
     let mut all = order(saved).to_vec();
@@ -93,12 +118,20 @@ pub fn placed(saved: &[String], which: Status, to: usize) -> Vec<String> {
     all.into_iter().map(|s| s.key().to_string()).collect()
 }
 
-/// Where a dragged button would be put among the `n` buttons the island shows: before the button of this index, `n` for the end.
-/// `first_left` is the first button's left edge, `step` the distance from one button's left edge to the next one's and `button` a
-/// button's width (device px, screen coordinates); the pointer is at `x`. It is the number of buttons whose middle is left of the
-/// pointer, so the place changes when the pointer crosses the middle of a button.
-pub fn drop_index(n: usize, first_left: i32, step: i32, button: i32, x: i32) -> usize {
-    (0..n).filter(|&i| x > first_left + i as i32 * step + button / 2).count()
+/// Where a dragged button would be put among the buttons the island shows: before the button of this index, their number for the
+/// end. `first_left` is the first button's left edge, `gap` the room between two buttons and `widths` each button's width (device px,
+/// screen coordinates); the pointer is at `x`. It is the number of buttons whose middle is left of the pointer, so the place changes
+/// when the pointer crosses the middle of a button.
+pub fn drop_index(first_left: i32, gap: i32, widths: &[i32], x: i32) -> usize {
+    let mut left = first_left;
+    widths
+        .iter()
+        .filter(|&&w| {
+            let middle = left + w / 2;
+            left += w + gap;
+            x > middle
+        })
+        .count()
 }
 
 /// Whether a drop before index `insert` moves the button that stands at index `at` (both count in the buttons that are shown): a drop
@@ -114,6 +147,15 @@ pub fn drop_moves(at: usize, insert: usize) -> bool {
 /// their neighbours: `which` is put directly before the shown button it was dropped before, or directly after the last shown one,
 /// and nothing else changes its order.
 pub fn dropped(saved: &[String], shown: &[Status], which: Status, insert: usize) -> Option<Vec<String>> {
+    // (the IME's mode goes with the input language: dragged, the pair moves, and the place counts in the buttons without the mode;
+    // the mode alone stands for the language)
+    if shown.contains(&Status::ImeMode) {
+        let pair = shown.contains(&Status::Language);
+        let insert = if pair { shown[..insert.min(shown.len())].iter().filter(|s| **s != Status::ImeMode).count() } else { insert };
+        let which = if which == Status::ImeMode { Status::Language } else { which };
+        let shown: Vec<Status> = shown.iter().filter(|s| !pair || **s != Status::ImeMode).map(|s| if *s == Status::ImeMode { Status::Language } else { *s }).collect();
+        return dropped(saved, &shown, which, insert);
+    }
     let at = shown.iter().position(|s| *s == which)?;
     if !drop_moves(at, insert) {
         return None;
@@ -224,13 +266,16 @@ mod tests {
     #[test]
     fn the_pointer_puts_a_dragged_button_before_the_first_button_whose_middle_it_has_not_passed() {
         // four buttons 32 px wide, 36 px from one to the next, the first at x = 100: middles at 116, 152, 188, 224
-        let at = |x: i32| drop_index(4, 100, 36, 32, x);
+        let at = |x: i32| drop_index(100, 4, &[32; 4], x);
         assert_eq!((at(0), at(100), at(116)), (0, 0, 0), "left of the first middle (and far left of the island): the first place");
         assert_eq!((at(117), at(152)), (1, 1));
         assert_eq!((at(153), at(188)), (2, 2));
         assert_eq!((at(189), at(224)), (3, 3));
         assert_eq!((at(225), at(5000)), (4, 4), "past the last middle: the end");
-        assert_eq!(drop_index(0, 100, 36, 32, 150), 0, "no buttons: one place");
+        assert_eq!(drop_index(100, 4, &[], 150), 0, "no buttons: one place");
+        // a wider second button (the network's with the speed): middles at 116, 186, 256
+        let wide = |x: i32| drop_index(100, 4, &[32, 100, 32], x);
+        assert_eq!((wide(117), wide(186), wide(187), wide(256), wide(257)), (1, 1, 2, 2, 3));
         // a drop before itself or before its right neighbour moves nothing
         assert!(!drop_moves(1, 1) && !drop_moves(1, 2));
         assert!(drop_moves(1, 0) && drop_moves(1, 3) && drop_moves(0, 2) && drop_moves(3, 0));
@@ -286,5 +331,23 @@ mod tests {
         assert_eq!(Status::from_key("clock"), None);
         let unique: std::collections::HashSet<&str> = Status::ALL.iter().map(|s| s.key()).collect();
         assert_eq!(unique.len(), Status::ALL.len());
+    }
+
+    #[test]
+    fn the_ime_mode_goes_with_the_input_language() {
+        const M: Status = Status::ImeMode;
+        assert_eq!(drawn(&[], &[], false, true, true, false), [S, M, L, N, V], "the mode, then the input methods' button");
+        assert_eq!(drawn(&[], &[], false, false, true, false), [S, M, N, V], "one input method: the mode alone, where the pair stands");
+        assert_eq!(drawn(&[], &[], false, true, false, false), [S, L, N, V], "a keyboard without an IME in front: no mode");
+        assert_eq!(drawn(&[], &[], false, false, false, false), [S, N, V]);
+        assert_eq!(drawn(&[], &keys(&["language"]), false, true, true, false), [S, N, V], "hidden with it");
+        assert!(Status::from_key("ime-mode").is_none() && !Status::ALL.contains(&M), "not a row of its own");
+        let pair = drawn(&[], &[], false, true, true, false);
+        let last = Some(keys(&["eject", "security", "network", "volume", "language", "battery"]));
+        assert_eq!(dropped(&[], &pair, M, 5), last, "the mode dragged: the pair moves");
+        assert_eq!(dropped(&[], &pair, L, 5), last);
+        assert_eq!(dropped(&[], &pair, N, 1), Some(keys(&["eject", "security", "network", "language", "volume", "battery"])), "before the pair");
+        let alone = drawn(&[], &[], false, false, true, false);
+        assert_eq!(dropped(&[], &alone, M, 4), last, "the mode alone moves the language's place");
     }
 }

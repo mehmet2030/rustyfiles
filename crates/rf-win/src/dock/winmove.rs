@@ -1,8 +1,10 @@
 //! A window of another program moved to a monitor, or brought inside its monitor's work area: two kinds of row in a dock icon's
 //! menu ("Monitörde aç: 1, 2, 3" for the monitors, and fit-to-screen).
 //!
-//! WHICH NUMBER A MONITOR HAS: the number in its device name (`\\.\DISPLAY2` is 2), which is the number Windows' display settings
-//! show for it in the usual case. A name with no number takes its place in the list.
+//! WHICH NUMBER A MONITOR HAS: its place, from 1, among the connected monitors in the order of the numbers in their device names
+//! (`\\.\DISPLAY1` and `\\.\DISPLAY5` are 1 and 2), a name with no number last. The device numbers themselves have gaps (another
+//! port, a driver put in again). Windows documents no API for the number its display settings show; this order matched it in the
+//! case seen.
 //!
 //! WHERE A MOVED WINDOW GOES ([`moved_rect`]): it keeps its size (made smaller only when the other monitor's work area is smaller)
 //! and the same share of the free room around it: a window in the middle of one monitor is in the middle of the other, one in a
@@ -32,7 +34,9 @@ pub struct Screen {
     pub number: u32,
     /// Its `HMONITOR`.
     pub handle: isize,
+    pub rect: Rect,
     pub work: Rect,
+    pub primary: bool,
 }
 
 /// The number at the end of a display's device name (`\\.\DISPLAY12` -> 12).
@@ -43,13 +47,19 @@ pub fn display_number(name: &str) -> Option<u32> {
 
 /// The displays with their numbers, in the order of the numbers.
 pub fn numbered(displays: &[Display]) -> Vec<Screen> {
-    let mut v: Vec<Screen> = displays
-        .iter()
+    let mut v: Vec<&Display> = displays.iter().collect();
+    // (a stable sort: names with no number stay in the order of the list)
+    v.sort_by_key(|d| display_number(&d.name).map_or((true, 0), |n| (false, n)));
+    v.into_iter()
         .enumerate()
-        .map(|(i, d)| Screen { number: display_number(&d.name).unwrap_or(i as u32 + 1), handle: d.info.handle, work: d.info.work })
-        .collect();
-    v.sort_by_key(|s| s.number);
-    v
+        .map(|(i, d)| Screen {
+            number: i as u32 + 1,
+            handle: d.info.handle,
+            rect: d.info.rect,
+            work: d.info.work,
+            primary: d.primary,
+        })
+        .collect()
 }
 
 /// The monitors now.
@@ -130,6 +140,84 @@ pub fn wait_for_new_window(program: &Path, known: &HashSet<isize>, limit: Durati
     }
 }
 
+/// What a window that has just come is to a caller that moves an app's first window (issue 5627).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opened {
+    /// Not the app's real window, which comes after it: a splash screen (a popup window with neither a title bar nor a sizing
+    /// frame; a splash that is no popup is not told from a real window), or a window that is gone again already.
+    Passing,
+    /// It stays where it is: it stands on the wished monitor, or it covers its whole monitor and is not maximised (a game, which
+    /// may have changed the screen mode).
+    Stay,
+    /// It is to go to the wished monitor, which has this number.
+    Move(u32),
+}
+
+/// [`Opened`] of this window for a caller that wants it on the monitor `wished` (its handle), by the Dock's own full-screen rule.
+/// The monitors are listed once for all of it. Not for the UI thread.
+pub fn opened(hwnd: isize, wished: isize) -> Opened {
+    let _aware = super::system::aware_thread();
+    let Some(info) = super::fullscreen::window_info(windows::Win32::Foundation::HWND(hwnd as *mut _)) else { return Opened::Passing };
+    let (all, on) = (screens(), monitors::monitor_of_window(hwnd));
+    if all.iter().any(|s| Some(s.handle) == on && super::fullscreen::is_fullscreen(Some(&info), s.rect)) {
+        Opened::Stay
+    } else if !info.caption && info.borderless_popup {
+        Opened::Passing
+    } else {
+        all.iter().find(|s| s.handle == wished && on != Some(wished)).map_or(Opened::Stay, |s| Opened::Move(s.number))
+    }
+}
+
+/// The visible top-level windows there are now, those of the other virtual desktops too: taken BEFORE an app is started, so that
+/// no window that was there is taken for its new one. Unlike [`known_windows`] it asks nothing of the windows themselves (no title,
+/// no program), so a window that does not answer cannot hold up the start (issue 1711).
+pub fn windows_before_start() -> HashSet<isize> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        if unsafe { IsWindowVisible(h) }.as_bool() {
+            // SAFETY: `l` is the address of the set on the caller's stack, alive during EnumWindows.
+            unsafe { &mut *(l.0 as *mut HashSet<isize>) }.insert(h.0 as isize);
+        }
+        true.into()
+    }
+    let mut out = HashSet::new();
+    // SAFETY: `out` lives on this stack frame through EnumWindows, which calls back on this thread only.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut HashSet<isize> as isize));
+    }
+    out
+}
+
+/// Converts a `WINDOWPLACEMENT::rcNormalPosition` (workspace coordinates relative to docked appbars) to screen coordinates.
+pub fn workspace_to_screen(r: Rect, monitor_rect: Rect, monitor_work: Rect) -> Rect {
+    let dx = monitor_work.left - monitor_rect.left;
+    let dy = monitor_work.top - monitor_rect.top;
+    Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy)
+}
+
+/// Converts a screen rectangle to `WINDOWPLACEMENT::rcNormalPosition` workspace coordinates for the target monitor.
+pub fn screen_to_workspace(r: Rect, monitor_rect: Rect, monitor_work: Rect) -> Rect {
+    let dx = monitor_work.left - monitor_rect.left;
+    let dy = monitor_work.top - monitor_rect.top;
+    Rect::new(r.left - dx, r.top - dy, r.right - dx, r.bottom - dy)
+}
+
+/// Computes the new `WINDOWPLACEMENT::rcNormalPosition` for a minimized window moved from `from` to `to`, clamping/centering within
+/// `to_work` so the restored window is never off-screen.
+pub fn moved_minimized_rect(normal_wp: Rect, from_rect: Rect, from_work: Rect, to_rect: Rect, to_work: Rect) -> Rect {
+    let screen = if normal_wp.width() > 0 && normal_wp.height() > 0 {
+        moved_rect(workspace_to_screen(normal_wp, from_rect, from_work), from_work, to_work)
+    } else {
+        let w = (to_work.width() / 2).max(1);
+        let h = (to_work.height() / 2).max(1);
+        let x = to_work.left + (to_work.width() - w) / 2;
+        let y = to_work.top + (to_work.height() - h) / 2;
+        Rect::from_xywh(x, y, w, h)
+    };
+    screen_to_workspace(screen, to_rect, to_work)
+}
+
 /// The window as it stands when it is neither minimized nor maximized, and whether it was maximized. It is restored for that (a
 /// minimized window first to what it was before, then, if that was maximized, to its normal place).
 fn restored(hwnd: isize) -> Option<(Rect, bool)> {
@@ -162,21 +250,34 @@ fn place(hwnd: isize, r: Rect) -> bool {
 /// monitor, or Windows refused (a window of a program that runs as administrator). Not for the UI thread: the window's program is
 /// sent messages and may be slow to answer.
 pub fn move_to_screen(w: WinRef, number: u32) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, ShowWindow};
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, IsIconic, SW_MAXIMIZE, SetWindowPlacement, ShowWindow, WINDOWPLACEMENT};
     if !w.is_still() {
         return false;
     }
     let _aware = super::system::aware_thread();
     let all = screens();
     let Some(to) = all.iter().find(|s| s.number == number) else { return false };
-    let from = monitors::monitor_of_window(w.hwnd).and_then(|m| all.iter().find(|s| s.handle == m)).map_or(to.work, |s| s.work);
+    let from = monitors::monitor_of_window(w.hwnd).and_then(|m| all.iter().find(|s| s.handle == m)).copied().unwrap_or(*to);
+    let h = HWND(w.hwnd as *mut _);
+    // Keep minimized windows minimized by updating their restored placement directly (preserves WPF_RESTORETOMAXIMIZED and avoids
+    // flashing or stealing foreground).
+    // SAFETY: plain window placement queries/updates on a verified window handle.
+    if unsafe { IsIconic(h).as_bool() } {
+        let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if unsafe { GetWindowPlacement(h, &mut wp) }.is_ok() {
+            let normal = Rect::new(wp.rcNormalPosition.left, wp.rcNormalPosition.top, wp.rcNormalPosition.right, wp.rcNormalPosition.bottom);
+            let moved = moved_minimized_rect(normal, from.rect, from.work, to.rect, to.work);
+            wp.rcNormalPosition = RECT { left: moved.left, top: moved.top, right: moved.right, bottom: moved.bottom };
+            return unsafe { SetWindowPlacement(h, &wp) }.is_ok();
+        }
+    }
     let Some((win, was_max)) = restored(w.hwnd) else { return false };
-    let ok = place(w.hwnd, moved_rect(win, from, to.work));
+    let ok = place(w.hwnd, moved_rect(win, from.work, to.work));
     if was_max {
         // SAFETY: as above.
         unsafe {
-            let _ = ShowWindow(HWND(w.hwnd as *mut _), SW_MAXIMIZE);
+            let _ = ShowWindow(h, SW_MAXIMIZE);
         }
     }
     ok
@@ -228,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn a_displays_number_is_the_one_in_its_name() {
+    fn a_displays_device_number_is_read_from_its_name() {
         assert_eq!(display_number(r"\\.\DISPLAY1"), Some(1));
         assert_eq!(display_number(r"\\.\DISPLAY12"), Some(12));
         assert_eq!(display_number("DISPLAY"), None);
@@ -238,7 +339,7 @@ mod tests {
 
     #[test]
     fn a_window_can_be_sent_to_every_monitor_but_its_own() {
-        let s = |number, handle| Screen { number, handle, work: Rect::new(0, 0, 100, 100) };
+        let s = |number, handle| Screen { number, handle, rect: Rect::new(0, 0, 100, 100), work: Rect::new(0, 0, 100, 100), primary: number == 1 };
         assert!(targets(&[s(1, 10)], Some(10)).is_empty(), "one monitor: nowhere to send it");
         assert_eq!(targets(&[s(1, 10), s(2, 20), s(3, 30)], Some(20)), vec![1, 3]);
         assert_eq!(targets(&[s(1, 10), s(2, 20)], None), vec![1, 2], "a window on no known monitor can go to either");
@@ -278,10 +379,38 @@ mod tests {
     }
 
     #[test]
-    fn displays_are_numbered_by_name_and_listed_in_that_order() {
+    fn displays_are_numbered_by_their_place_in_the_order_of_their_names() {
         use super::super::system::MonitorInfo;
-        let d = |name: &str, handle| Display { name: name.into(), info: MonitorInfo { handle, rect: Rect::new(0, 0, 10, 10), work: Rect::new(0, 0, 10, 9), dpi: 96 }, primary: false };
-        let v = numbered(&[d(r"\\.\DISPLAY2", 20), d(r"\\.\DISPLAY1", 10)]);
-        assert_eq!(v.iter().map(|s| (s.number, s.handle)).collect::<Vec<_>>(), vec![(1, 10), (2, 20)]);
+        let d = |name: &str, handle, primary| Display { name: name.into(), info: MonitorInfo { handle, rect: Rect::new(0, 0, 10, 10), work: Rect::new(0, 0, 10, 9), dpi: 96 }, primary };
+        let got = |list: &[Display]| numbered(list).iter().map(|s| (s.number, s.handle, s.primary)).collect::<Vec<_>>();
+        assert_eq!(got(&[d(r"\\.\DISPLAY2", 20, false), d(r"\\.\DISPLAY1", 10, true)]), vec![(1, 10, true), (2, 20, false)]);
+        // a gap in the device numbers is no gap in the numbers shown
+        assert_eq!(got(&[d(r"\\.\DISPLAY1", 10, true), d(r"\\.\DISPLAY5", 50, false)]), vec![(1, 10, true), (2, 50, false)]);
+        assert_eq!(got(&[d(r"\\.\DISPLAY5", 50, false), d(r"\\.\DISPLAY1", 10, true)]), vec![(1, 10, true), (2, 50, false)]);
+        // names with no number come last, as they were listed
+        assert_eq!(got(&[d("B", 30, false), d("A", 40, false), d(r"\\.\DISPLAY5", 50, true)]), vec![(1, 50, true), (2, 30, false), (3, 40, false)]);
+    }
+
+    #[test]
+    fn minimized_window_placement_respects_taskbar_offsets_and_stays_inside_target() {
+        let from_rect = Rect::new(0, 0, 1920, 1080);
+        let from_work = Rect::new(0, 48, 1920, 1080); // 48 px top taskbar
+        let to_rect = Rect::new(-1440, 0, 0, 900);
+        let to_work = Rect::new(-1380, 0, 0, 900); // 60 px left taskbar, negative origin
+        let wp = Rect::new(100, 100, 900, 700);
+        let screen = workspace_to_screen(wp, from_rect, from_work);
+        assert_eq!(screen, Rect::new(100, 148, 900, 748));
+        assert_eq!(screen_to_workspace(screen, from_rect, from_work), wp);
+
+        let moved_wp = moved_minimized_rect(wp, from_rect, from_work, to_rect, to_work);
+        let moved_screen = workspace_to_screen(moved_wp, to_rect, to_work);
+        assert!(to_work.covers(&moved_screen), "{moved_screen:?} outside {to_work:?}");
+        assert_eq!((moved_screen.width(), moved_screen.height()), (800, 600));
+
+        // empty/degenerate normal placement falls back to a centered box inside target work area
+        let empty = moved_minimized_rect(Rect::new(0, 0, 0, 0), from_rect, from_work, to_rect, to_work);
+        let empty_screen = workspace_to_screen(empty, to_rect, to_work);
+        assert!(to_work.covers(&empty_screen), "{empty_screen:?} outside {to_work:?}");
+        assert!(empty_screen.width() > 0 && empty_screen.height() > 0);
     }
 }

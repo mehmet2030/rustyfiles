@@ -5,7 +5,8 @@
 //!
 //! The file is read on a background thread; "Opening…" shows until it is ready.
 
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::text::Markdown;
 
 use crate::look::viewer::{Prepared, Probe, Viewer};
 use crate::t;
@@ -16,24 +17,36 @@ pub struct DocumentViewer {
     view: Option<Entity<DocView>>,
 }
 
-struct DocView {
-    /// None while the file is being read.
-    doc: Option<Result<Doc, String>>,
+pub(super) struct DocView {
+    doc: Option<Result<Markdown, String>>,
+}
+
+impl DocView {
+    /// Loading and parsing belong to the same job. Keep only the rendered
+    /// document after conversion, including for large notebooks and sheets.
+    pub(super) fn load(cx: &mut App, read: impl FnOnce() -> Result<Markdown, String> + Send + 'static) -> Entity<Self> {
+        cx.new(|cx| {
+            let task = cx.background_spawn(async move { read() });
+            cx.spawn(async move |this, cx| {
+                let doc = task.await;
+                let _ = this.update(cx, |v: &mut DocView, cx| {
+                    v.doc = Some(doc);
+                    cx.notify();
+                });
+            }).detach();
+            Self { doc: None }
+        })
+    }
 }
 
 impl Render for DocView {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui_kit::component::text::TextView;
         let p = crate::theme::Palette::for_window(window);
         let page = div().id("dl-doc-scroll").size_full().overflow_y_scroll().bg(p.content_bg).text_color(p.text).px_8().py_6();
         match &self.doc {
-            None => div().size_full().p_6().text_sm().text_color(p.text_secondary).child(t!("Açılıyor…")).into_any_element(),
             Some(Err(e)) => div().size_full().p_4().text_color(p.danger).child(crate::i18n::td(e)).into_any_element(),
-            Some(Ok(Doc::Markdown(md))) => page.child(TextView::markdown("dl-doc", SharedString::from(md.clone()))).into_any_element(),
-            // (as Markdown: the toolkit's HTML parser closes the app on many pages, see `html_page_as_text`, issue 802)
-            Some(Ok(Doc::Html(html))) => {
-                page.child(TextView::markdown("dl-doc", SharedString::from(super::markdown::html_page_as_text(html)))).into_any_element()
-            }
+            Some(Ok(text)) => text.in_pane(page, window).into_any_element(),
+            _ => div().size_full().p_6().text_sm().text_color(p.text_secondary).child(t!("Açılıyor…")).into_any_element(),
         }
     }
 }
@@ -57,20 +70,14 @@ impl Viewer for DocumentViewer {
         kind(f).is_some()
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
-        let (path, kind) = (f.path.clone(), kind(f));
-        self.view = Some(cx.new(|cx| {
-            if let Some(kind) = kind {
-                let task = cx.background_spawn(async move { rf_win::docs::read(&path, kind, &|s| crate::i18n::t(s).to_string()).map_err(|e| format!("{e:#}")) });
-                cx.spawn(async move |this, cx| {
-                    let doc = task.await;
-                    let _ = this.update(cx, |v: &mut DocView, cx| {
-                        v.doc = Some(doc);
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }
-            DocView { doc: None }
+        let path = f.path.clone();
+        self.view = kind(f).map(|kind| DocView::load(cx, move || {
+            let doc = rf_win::docs::read(&path, kind, &|s| crate::i18n::t(s).to_string()).map_err(|e| format!("{e:#}"))?;
+            let source = match doc {
+                Doc::Markdown(md) => md,
+                Doc::Html(html) => super::markdown::html_page_as_text(&html),
+            };
+            Ok(Markdown::parse(&source, super::markdown::open_link))
         }));
         Prepared::new((900.0, 760.0), super::file_name(&f.path))
     }

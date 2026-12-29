@@ -16,14 +16,15 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use futures::channel::oneshot;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use gpui::*;
 use rf_core::Location;
 use rf_core::desktop::items::{ItemId, Origin};
 use rf_core::desktop::store::{SortName, SortPref};
 use rf_win::fileops::{self, Transfer};
 
 use super::drop::Accepts;
+use super::links::Style;
 use super::menupoint::Via;
 use super::policy::{self, Refusal};
 use super::rename_check::{self, Check, Problem};
@@ -57,6 +58,11 @@ impl DesktopView {
         paths.iter().any(|p| policy::is_under(p, &public))
     }
 
+    /// Ctrl, Shift and Alt for the drop being carried out: what its menu chose (a drop with the right button), else the keys held.
+    fn drop_keys(&self) -> (bool, bool, bool) {
+        self.asked_keys.unwrap_or_else(crate::ops::drop_keys)
+    }
+
     /// Where `sources` would go when dropped on the folder item `target`, and what the rules say about it: read-only, the Public
     /// Desktop, copy or move (`policy::into_folder`). One answer for the pointer while dragging and for the drop itself.
     pub(super) fn drop_target_folder(&self, target: &ItemId, sources: &[PathBuf], ctrl: bool, shift: bool) -> Option<(PathBuf, Result<Transfer, Refusal>)> {
@@ -80,6 +86,12 @@ impl DesktopView {
             Refusal::RealBin => t!("Deneme masaüstünde gerçek Geri Dönüşüm Kutusu boşaltılmaz"),
         };
         self.say(text, cx);
+    }
+
+    /// Tells the user that a new item, a pasted file or a shortcut could not be made, with Windows' reason.
+    pub(super) fn say_not_made(&mut self, e: &anyhow::Error, cx: &mut Context<Self>) {
+        let text = format!("{}: {}", t!("Yeni öğe oluşturulamadı"), crate::shellless::op_failure_text(e));
+        self.say(&text, cx);
     }
 
     /// Whether the desktop's files may be changed now; says why not, when not. `ids`: the items the change is for.
@@ -108,7 +120,7 @@ impl DesktopView {
                     cx.defer(move |cx| super::open::open_location(None, Location::Path(path), cx));
                 } else {
                     // a shortcut to a folder opens that folder in rustyfiles too, not in Explorer (a user on Discord, 2026-11-20)
-                    crate::folder_view::open_file_or_link(path, cx, |dir, cx| super::open::open_location(None, Location::Path(dir), cx));
+                    crate::folder_view::open_file_or_link(path, cx, |loc, cx| super::open::open_location(None, loc, cx));
                 }
             }
         }
@@ -168,8 +180,26 @@ impl DesktopView {
         }
     }
 
-    /// Alt+Enter. The window can rename and change attributes, so it opens LOCKED (everything shown, nothing applied) whenever
-    /// changing these files is not allowed: in the read-only preview, and for Public Desktop items.
+    /// "Open file location" (issue 1940): the folder that holds the one selected item, with the item selected, in a rustyfiles
+    /// window — a shortcut's target's folder, as Windows' own command opens it. The .lnk is read for its target on the shell thread
+    /// (COM), and the window is started from there, so neither the interface thread nor this one waits for a disk.
+    pub(super) fn open_file_location(&mut self) {
+        let ids = self.selection_ids();
+        let [id] = ids.as_slice() else { return };
+        let Some(path) = self.path_of(id) else { return };
+        std::thread::spawn(move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            rf_win::sta::run(move |_| {
+                let _ = tx.send(rf_win::ctxmenu::open_location(&path));
+            });
+            if let Ok(target) = rx.recv() {
+                crate::dock::actions::run_rustyfiles(crate::dock::actions::show_in_folder_args(&target));
+            }
+        });
+    }
+
+    /// Alt+Enter. The window can rename and change attributes, so it opens locked whenever changing these files is not allowed.
+    /// The preview locks every edit. A Public Desktop item locks the file alone and its Compatibility settings still save.
     pub(super) fn properties(&mut self, cx: &mut Context<Self>) {
         let ids = self.selection_ids();
         // a system icon has its own Properties (System for This PC, the bin's settings for the Recycle Bin ...), not the Desktop folder's
@@ -179,7 +209,11 @@ impl DesktopView {
             return self.virtual_properties(k, cx);
         }
         let origins: Vec<Origin> = ids.iter().map(|i| self.item(i).map_or(Origin::Public, |it| it.origin)).collect();
-        let locked = policy::change_items(self.read_only(), &origins).is_err();
+        let locked = match policy::change_items(self.read_only(), &origins) {
+            Ok(()) => crate::properties_view::Lock::Open,
+            Err(policy::Refusal::NotYours) => crate::properties_view::Lock::Shared,
+            Err(_) => crate::properties_view::Lock::ReadOnly,
+        };
         let mut paths = self.paths_of(&ids);
         if paths.is_empty() {
             paths.extend(self.backend.as_ref().and_then(|b| b.target_dir()));
@@ -211,9 +245,14 @@ impl DesktopView {
         if paths.is_empty() {
             return;
         }
+        // a cut is marked as in the file list, so Esc can cancel it and the lists draw the items faded (issue 1927)
+        crate::cut_marks::cutting((kind == Transfer::Move).then_some(paths.as_slice()));
+        cx.notify();
         // OpenClipboard can wait on other apps: never on the UI thread
-        rf_win::sta::run(move |owner| {
-            if let Err(e) = rf_win::clipboard::set_files(owner, &paths, kind) {
+        rf_win::sta::run_clipboard(move |owner| match rf_win::clipboard::set_files(owner, &paths, kind) {
+            Ok(_) => crate::cut_marks::written(&paths),
+            Err(e) => {
+                crate::cut_marks::cutting(None);
                 log::warn!("desktop clipboard: {e:#}");
             }
         });
@@ -235,17 +274,53 @@ impl DesktopView {
         let at = self.take_menu_point(via);
         // GetClipboardData can block on a slow source app
         let (tx, rx) = oneshot::channel();
-        rf_win::sta::run(move |owner| {
+        rf_win::sta::run_clipboard(move |owner| {
             let _ = tx.send(rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("desktop paste: {e:#}")).ok().flatten());
         });
         cx.spawn(async move |this, cx| {
             let clip = rx.await.ok().flatten();
-            // (no files with paths: another program's virtual files, see `rf_win::vfiles`)
+            // (no files with paths: another program's virtual files, see `rf_win::vfiles`; and with none of those either, a picture or
+            // text becomes a file, as Ctrl+V in a folder does: asked for on Discord, 2026-12-20, a snip pasted onto the desktop)
             if clip.is_none() && !rf_win::vfiles::clipboard_has() {
+                let (ctx, crx) = oneshot::channel();
+                rf_win::sta::run_clipboard(move |owner| {
+                    let _ = ctx.send(rf_win::clipboard::get_content(owner).map_err(|e| log::warn!("desktop paste: {e:#}")).ok().flatten());
+                });
+                let Ok(Some(made)) = crx.await else { return };
+                if matches!(&made, rf_win::clipboard::Content::Text(t) if t.trim().is_empty()) {
+                    return;
+                }
+                let task = cx.update(|cx| crate::ops::write_pasted(made, dir, cx));
+                match task.await {
+                    Ok(path) => {
+                        crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                        // (its rename box opens once the folder watcher has told the model about it, as for a new item)
+                        let _ = this.update(cx, |v, cx| {
+                            v.want_rename = name.as_ref().map(|n| (ItemId::user(n), Instant::now()));
+                            if let (Some(n), Some(at)) = (name, at) {
+                                v.near = Some(Near { ids: vec![ItemId::user(&n)], at, since: Instant::now() });
+                            }
+                            cx.notify();
+                        });
+                    }
+                    Err(e) => {
+                        log::warn!("desktop paste as a file: {e:#}");
+                        let _ = this.update(cx, |v, cx| v.say_not_made(&e, cx));
+                    }
+                }
                 return;
             }
             cx.update(|cx| match clip {
-                Some((paths, kind)) => crate::status_center::transfer_then(cx, kind, paths, dir, move |arrived, cx| select_arrived(&this, arrived, at, cx)),
+                Some((paths, kind)) => {
+                    let cut = paths.clone();
+                    crate::status_center::transfer_then(cx, kind, paths, dir, move |arrived, cx| {
+                        if !arrived.is_empty() {
+                            crate::cut_marks::pasted(kind, &cut);
+                        }
+                        select_arrived(&this, arrived, at, cx)
+                    })
+                }
                 None => crate::status_center::paste_virtual(cx, dir, move |arrived, cx| select_arrived(&this, arrived, at, cx)),
             });
         })
@@ -254,29 +329,149 @@ impl DesktopView {
 
     /// Files from other programs dropped on an empty place: into the Desktop folder, copied or moved by the usual rules, and standing
     /// next to the point (canvas pixels) they were dropped at.
-    pub(super) fn take_in(&mut self, paths: Vec<PathBuf>, at: (i32, i32), window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn take_in(&mut self, paths: Vec<PathBuf>, at: (i32, i32), _window: &mut Window, cx: &mut Context<Self>) {
         if let Err(why) = policy::add_to_desktop(self.read_only()) {
             return self.refuse(why, cx);
         }
         let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) else { return };
+        let (ctrl, shift, alt) = self.drop_keys();
+        // Alt or Ctrl+Shift, as in Explorer and the file list (issue 862): a shortcut to each item, made here, not the items themselves
+        if !paths.is_empty() && crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) {
+            return self.make_links(paths, dir, Style::Pasted, Some(at), cx);
+        }
         if paths.is_empty() || rf_win::dnd::is_invalid_drop(&paths, &dir) {
             return;
         }
-        let m = window.modifiers();
-        let kind = crate::ops::drop_transfer(&paths, &dir, m.control, m.shift);
+        let kind = crate::ops::drop_transfer(&paths, &dir, ctrl, shift);
         let this = cx.entity().downgrade();
-        crate::status_center::transfer_then(cx, kind, paths, dir, move |arrived, cx| select_arrived(&this, arrived, Some(at), cx));
+        crate::workspace::transfer_dropped(cx, kind, paths, dir, move |arrived, cx| select_arrived(&this, arrived, Some(at), cx));
+    }
+
+    /// The desktop's own items let go on the desktop with Alt or Ctrl+Shift held: a shortcut to each, made in the Desktop folder and
+    /// standing at `at` (canvas pixels), as Explorer does, instead of a move of the icons (issue 862). False when those keys are not
+    /// held, and the icons move as before.
+    pub(super) fn links_on_desktop(&mut self, paths: Vec<PathBuf>, at: (i32, i32), cx: &mut Context<Self>) -> bool {
+        let (ctrl, shift, alt) = self.drop_keys();
+        if paths.is_empty() || !crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) {
+            return false;
+        }
+        if let Err(why) = policy::add_to_desktop(self.read_only()) {
+            self.refuse(why, cx);
+            return true;
+        }
+        let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) else { return false };
+        self.make_links(paths, dir, Style::Pasted, Some(at), cx);
+        true
     }
 
     // ---------- delete ----------
 
     pub(super) fn delete_selection(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.selection_ids();
-        if ids.is_empty() || self.renaming.is_some() || !self.may_change(&ids, cx) {
+        if ids.is_empty() || self.renaming.is_some() {
             return;
         }
-        let paths = self.paths_of(&ids);
-        self.delete_paths(paths, permanent, window, cx);
+        // (an item the model no longer knows is not ours to change)
+        let origins: Vec<Origin> = ids.iter().map(|i| self.item(i).map_or(Origin::Virtual(rf_core::desktop::virtuals::VirtualKind::ThisPc), |it| it.origin)).collect();
+        match policy::delete_items(self.read_only(), self.is_scratch(), &origins) {
+            Err(why) => self.refuse(why, cx),
+            Ok(false) => {
+                let paths = self.paths_of(&ids);
+                self.delete_paths(paths, permanent, window, cx);
+            }
+            Ok(true) => {
+                let (shared, own): (Vec<PathBuf>, Vec<PathBuf>) = self.paths_of(&ids).into_iter().partition(|p| self.under_public(std::slice::from_ref(p)));
+                self.delete_shared(shared, own, permanent, window, cx);
+            }
+        }
+    }
+
+    /// Items of the Public Desktop (with the user's own `own` selected beside them): every account on the PC has them and only an
+    /// administrator may delete them. With the administrator switch on, the helper deletes them after its own question and Windows asks
+    /// nothing (`admin_helper::delete_shared`); without it (or with an older helper), [`Self::ask_shared`].
+    fn delete_shared(&mut self, shared: Vec<PathBuf>, own: Vec<PathBuf>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::admin_helper::ON.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.ask_shared(shared, own, permanent, window, cx);
+        }
+        // (the user's own items go the usual way, with their own question)
+        self.delete_paths(own, permanent, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = shared.clone();
+            let out = cx.background_spawn(async move { crate::admin_helper::delete_shared(&paths) }).await;
+            log::info!("shared desktop: helper delete {out:?}");
+            use crate::admin_helper::SharedDelete;
+            match out {
+                SharedDelete::Done | SharedDelete::Declined => {}
+                SharedDelete::Failed => {
+                    let _ = this.update(cx, |v, cx| v.say(t!("Ortak masaüstündeki bazı öğeler silinemedi"), cx));
+                }
+                SharedDelete::Unavailable => {
+                    let _ = this.update_in(cx, |v, window, cx| v.ask_shared(shared, Vec::new(), permanent, window, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The way without the helper: the user is always asked, whatever "Confirm before deleting" says, and Windows asks for an
+    /// administrator next. With Explorer running, Windows' own copy engine moves them to the Recycle Bin (and asks for the rights
+    /// itself); without it (rustyfiles as the shell, where that engine never finishes) an elevated copy of rustyfiles deletes them for
+    /// good (`rf_win::desktop::shared_delete`), and the question says so. The user's own items go the usual way after the same answer.
+    fn ask_shared(&mut self, shared: Vec<PathBuf>, own: Vec<PathBuf>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let to_bin = rf_win::engine_guard::shell_present();
+        let what = if shared.len() == 1 { format!("\"{}\"", rf_core::history::display_name(&shared[0])) } else { crate::i18n::items(shared.len()) };
+        let how = if to_bin {
+            t!("Bu bilgisayardaki bütün hesapların masaüstünde. Herkes için Geri Dönüşüm Kutusu'na taşınacak; Windows yönetici izni isteyecek.")
+        } else {
+            t!("Bu bilgisayardaki bütün hesapların masaüstünde. Herkes için kalıcı olarak silinecek; Windows yönetici izni isteyecek.")
+        };
+        let msg = format!("{what}: {how}");
+        let this = cx.entity().downgrade();
+        crate::prompt::show(
+            t!("Herkes için silinsin mi?"),
+            Some(msg),
+            None,
+            vec![
+                crate::prompt::Button::new(t!("Herkes için sil"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                    if !own.is_empty() {
+                        let permanent = permanent || !cx.global::<crate::settings::Settings>().delete_to_bin;
+                        crate::status_center::delete(cx, own.clone(), permanent);
+                    }
+                    let (shared, this) = (shared.clone(), this.clone());
+                    cx.spawn(async move |cx| {
+                        use rf_win::desktop::shared_delete::Outcome;
+                        let out = cx
+                            .background_spawn(async move {
+                                if !to_bin {
+                                    return rf_win::desktop::shared_delete::delete_elevated(&shared);
+                                }
+                                match rf_win::fileops::delete(&shared, false) {
+                                    Ok(true) => Outcome::Done,
+                                    // (Windows' administrator question was answered no, or the engine's own window cancelled)
+                                    Ok(false) => Outcome::Declined,
+                                    Err(e) => {
+                                        log::warn!("shared desktop: the move to the Recycle Bin failed: {e:#}");
+                                        Outcome::Failed
+                                    }
+                                }
+                            })
+                            .await;
+                        log::info!("shared desktop: delete {out:?} (to the bin: {to_bin})");
+                        let text = match out {
+                            Outcome::Done => return,
+                            Outcome::Declined => t!("Silinmedi: Windows'un yönetici izni verilmedi"),
+                            Outcome::Failed => t!("Ortak masaüstündeki bazı öğeler silinemedi"),
+                        };
+                        let _ = this.update(cx, |v, cx| v.say(text, cx));
+                    })
+                    .detach();
+                    Ok(())
+                }),
+                crate::prompt::Button::cancel(),
+            ],
+            window,
+            cx,
+        );
     }
 
     /// Asks first, per Settings -> "Confirm before deleting", then hands the paths to the Status Center's delete (which records the
@@ -351,8 +546,7 @@ impl DesktopView {
                 }
                 Err(e) => {
                     log::warn!("desktop new item: {e:#}");
-                    let text = format!("{}: {e:#}", t!("Yeni öğe oluşturulamadı"));
-                    let _ = this.update(cx, |v, cx| v.say(&text, cx));
+                    let _ = this.update(cx, |v, cx| v.say_not_made(&e, cx));
                 }
             }
         })
@@ -379,7 +573,10 @@ impl DesktopView {
         let shown = cx.global::<crate::settings::Settings>().show_extensions && !names::extension_never_shown(&it.name);
         let (text, select_to) = rename_check::edit_text(&it.name, it.is_dir, shown);
         let hidden_ext = rename_check::hidden_extension(&it.name, it.is_dir, shown);
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+        // a box that wraps the name under the icon and grows with it, as Explorer's does on the desktop and as the Grid Tiles view's
+        // does (issue 1700): one line in a tile this narrow showed a few letters of a long name and scrolled sideways (the owner,
+        // 2026-12-25)
+        let input = cx.new(|cx| crate::text_menu::rename_area(text, super::label::FOCUSED_LINES, window, cx));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
             InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
@@ -412,9 +609,7 @@ impl DesktopView {
         self.rename_sub = None;
         window.focus(&self.focus, cx);
         let typed = r.input.read(cx).value().to_string();
-        let siblings: Vec<String> = self.items.iter().filter(|i| i.origin == Origin::User && i.id != r.id).map(|i| i.name.clone()).collect();
-        let refs: Vec<&str> = siblings.iter().map(String::as_str).collect();
-        match rename_check::check(&r.old, &typed, r.hidden_ext.as_deref(), &refs) {
+        match rename_check::check(&r.old, &typed, r.hidden_ext.as_deref()) {
             Check::Unchanged => {}
             Check::Refuse(problem) => {
                 let why = match problem {
@@ -422,7 +617,6 @@ impl DesktopView {
                     Problem::Characters => t!("Dosya adı şu karakterleri içeremez: \\ / : * ? \" < > | ve nokta ile bitemez."),
                     Problem::Reserved => t!("Bu ad Windows tarafından ayrılmıştır; başka bir ad deneyin."),
                     Problem::TooLong => t!("Ad çok uzun (en çok 255 karakter)."),
-                    Problem::Taken => t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."),
                 };
                 crate::prompt::notice(t!("Yeniden adlandır"), format!("{}\n\n{why}", typed.trim()), window, cx);
             }
@@ -441,14 +635,18 @@ impl DesktopView {
         } else {
             None
         };
-        let (from, to) = (dir.join(&r.old), dir.join(&new_name));
-        let (old_id, new_id) = (ItemId::user(&r.old), ItemId::user(&new_name));
+        let from = dir.join(&r.old);
+        let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             if let Some(rx) = confirm
                 && !rx.await.unwrap_or(false)
             {
                 return;
             }
+            // another item already has that name: a free one is offered, as in the file list
+            let Some(new_name) = crate::ops::settle_taken_name(&from, new_name, r.is_dir, handle, cx).await else { return };
+            let to = dir.join(&new_name);
+            let (old_id, new_id) = (ItemId::user(&r.old), ItemId::user(&new_name));
             // the shell's rename engine on a thread of its own, as the file list does it (not on a pool thread that other work shares)
             let (f2, n2) = (from.clone(), new_name.clone());
             let (tx, rx) = oneshot::channel::<anyhow::Result<bool>>();
@@ -461,7 +659,10 @@ impl DesktopView {
             match rx.await.unwrap_or(Ok(false)) {
                 Ok(true) => {
                     crate::undo::push(crate::undo::UndoOp::Renamed { from: from.clone(), to: to.clone() });
-                    cx.update(|cx| crate::tags::update(cx, |t| t.moved(&from, &to)));
+                    cx.update(|cx| {
+                        crate::tags::update(cx, |t| t.moved(&from, &to));
+                        crate::places::pins_follow(cx, &from, Some(&to));
+                    });
                     // the cell goes with the item; the folder watcher shows the new name a moment later
                     let _ = this.update(cx, |v, cx| {
                         v.store.edit().rename(&old_id, &new_id);
@@ -489,11 +690,14 @@ impl DesktopView {
 
     // ---------- icons: move, hand over ----------
 
-    /// Moves the icons by `delta` canvas pixels: each lands in the cell its own top-left corner is nearest to (so the group keeps its
-    /// shape), a taken cell sends the icon to the nearest free one. Only our layout file changes.
+    /// Moves the icons by `delta` canvas pixels onto `b.canvas`: each lands in the cell its own top-left corner is nearest to (so the
+    /// group keeps its shape), a taken cell sends the icon to the nearest free one. When any icon came from another monitor, peer views
+    /// refresh so the source monitor stops drawing it. Only our layout file changes.
     pub(super) fn move_icons(&mut self, ids: &[ItemId], delta: (i32, i32), cx: &mut Context<Self>) {
         let Some(b) = self.backend.clone() else { return };
-        if delta == (0, 0) {
+        let from: Vec<(ItemId, usize, rf_core::desktop::geom::Rect)> = ids.iter().filter_map(|i| self.cell_rect_on(i).map(|(mon, r)| (i.clone(), mon, r))).collect();
+        let cross_monitor = from.iter().any(|(_, mon, _)| *mon != b.canvas);
+        if from.is_empty() || (delta == (0, 0) && !cross_monitor) {
             return;
         }
         // with auto arrange on the arrangement decides where an icon stands: it does not land where it is put down
@@ -502,16 +706,19 @@ impl DesktopView {
             return;
         }
         self.touch_layout();
-        let from: Vec<(ItemId, rf_core::desktop::geom::Rect)> = ids.iter().filter_map(|i| self.cell_rect_of(i).map(|r| (i.clone(), r))).collect();
         // the moving icons give up their cells first, so that they can take each other's
-        for (id, _) in &from {
+        for (id, _, _) in &from {
             self.resolved.placed.remove(id);
         }
-        for (id, r) in &from {
+        for (id, _, r) in &from {
             self.store.edit().drop_item(&b.specs, &mut self.resolved, id, b.canvas, r.left + delta.0, r.top + delta.1);
         }
         self.rebuild_placed();
         self.schedule_save(cx);
+        if cross_monitor {
+            // another monitor's window still held these items in its own `resolved`
+            self.refresh_peers(cx);
+        }
         cx.notify();
     }
 
@@ -522,28 +729,59 @@ impl DesktopView {
         }
         match accepts {
             Accepts::Folder => {
-                let m = window.modifiers();
-                let Some((dest, verdict)) = self.drop_target_folder(target, &sources, m.control, m.shift) else { return };
+                let (ctrl, shift, alt) = self.drop_keys();
+                let Some((dest, verdict)) = self.drop_target_folder(target, &sources, ctrl, shift) else { return };
+                // Alt or Ctrl+Shift (issue 862): a shortcut to each item, made in the folder, where a copy would be allowed (never in
+                // the read-only preview or the Public Desktop); a shortcut beside its own item is made, one in the folder it points at
+                // (or below it) is not
+                if crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) {
+                    if rf_win::dnd::is_invalid_drop_as(&sources, &dest, Transfer::Copy) {
+                        return;
+                    }
+                    let dest_public = self.public_dir().is_some_and(|p| policy::is_under(&dest, &p));
+                    match policy::links_into_folder(self.read_only(), dest_public) {
+                        Ok(()) => {
+                            cx.spawn(async move |this, cx| {
+                                if let Err(e) = cx.background_spawn(async move { crate::ops::make_shortcuts(&sources, &dest) }).await {
+                                    let _ = this.update(cx, |v, cx| v.say_not_made(&e, cx));
+                                }
+                            })
+                            .detach();
+                        }
+                        Err(why) => self.refuse(why, cx),
+                    }
+                    return;
+                }
                 if rf_win::dnd::is_invalid_drop(&sources, &dest) {
                     return;
                 }
                 // read-only: no; into the Public Desktop: no; the Public Desktop's own files are copied, never moved out
                 match verdict {
-                    Ok(kind) => crate::status_center::transfer(cx, kind, sources, dest),
+                    Ok(kind) => crate::workspace::transfer_dropped(cx, kind, sources, dest, |_, _| {}),
                     Err(why) => self.refuse(why, cx),
                 }
             }
             Accepts::RecycleBin => {
-                if let Err(why) = policy::change_items(self.read_only(), &[]) {
-                    return self.refuse(why, cx);
+                // Files of the Public Desktop dropped on the bin go the way Delete takes them (the question and Windows' administrator
+                // prompt, or the helper): `delete_paths` alone refused them with "not changed here" (#3205)
+                let public = self.public_dir();
+                let origins: Vec<Origin> = sources.iter().map(|p| policy::origin_of_path(p, public.as_deref())).collect();
+                match policy::delete_items(self.read_only(), self.is_scratch(), &origins) {
+                    Err(why) => self.refuse(why, cx),
+                    Ok(false) => self.delete_paths(sources, false, window, cx),
+                    Ok(true) => {
+                        let (shared, own): (Vec<PathBuf>, Vec<PathBuf>) = sources.into_iter().partition(|p| self.under_public(std::slice::from_ref(p)));
+                        self.delete_shared(shared, own, false, window, cx);
+                    }
                 }
-                self.delete_paths(sources, false, window, cx);
             }
             Accepts::Program => {
                 if let Some(program) = self.path_of(target) {
-                    // a shortcut that turns out to point at a folder is such a folder: it follows the same rules as one
-                    let m = window.modifiers();
-                    let rules = FolderRules { read_only: self.read_only(), public_dir: self.public_dir(), sources_public: self.under_public(&sources), ctrl: m.control, shift: m.shift };
+                    // a shortcut that turns out to point at a folder is such a folder: it follows the same rules as one (the keys and the
+                    // source's allowed effects are read now, at the drop)
+                    let (ctrl, shift, alt) = self.drop_keys();
+                    let links = crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed());
+                    let rules = FolderRules { read_only: self.read_only(), public_dir: self.public_dir(), sources_public: self.under_public(&sources), ctrl, shift, links };
                     give_to_program(program, sources, rules, cx);
                 }
             }
@@ -568,6 +806,13 @@ impl DesktopView {
         self.refresh_peers(cx);
     }
 
+    pub(super) fn set_room(&mut self, room: rf_core::desktop::grid::Room, cx: &mut Context<Self>) {
+        self.touch_layout();
+        self.store.edit().set_room(room);
+        self.recompute(cx);
+        self.refresh_peers(cx);
+    }
+
     pub(super) fn set_align(&mut self, on: bool, cx: &mut Context<Self>) {
         self.touch_layout();
         self.store.edit().set_align_to_grid(on);
@@ -575,7 +820,7 @@ impl DesktopView {
         self.refresh_peers(cx);
     }
 
-    /// "Sort by": the icons are laid out once in that order from the top-left and stay where they are put from then on.
+    /// "Sort by": the icons of each monitor are laid out there once in that order from the top-left and stay where they are put from then on.
     pub(super) fn sort_by(&mut self, key: SortName, descending: bool, cx: &mut Context<Self>) {
         let Some(b) = self.backend.clone() else { return };
         self.touch_layout();
@@ -591,9 +836,7 @@ impl DesktopView {
         rf_core::desktop::items::sort_items(&mut items, key.key(), pref.dir());
         let shown: Vec<ItemId> = items.iter().map(|i| i.id.clone()).collect();
         let model = b.items.listing();
-        self.store.edit().set_auto_arrange(true);
-        let resolved = self.store.edit().resolve(&b.specs, rf_core::desktop::layout::Listing { shown: &shown, kept: &model.kept, complete: model.complete }, chrono::Utc::now().timestamp_millis());
-        self.store.edit().freeze(&b.specs, &resolved);
+        self.store.edit().sort_in_place(&b.specs, rf_core::desktop::layout::Listing { shown: &shown, kept: &model.kept, complete: model.complete }, chrono::Utc::now().timestamp_millis());
         self.recompute(cx);
         self.refresh_peers(cx);
     }
@@ -605,7 +848,7 @@ impl DesktopView {
         std::thread::spawn(move || {
             b.items.rescan();
             b.items.refresh_virtuals();
-            let _ = tx.unbounded_send(Msg::Wallpaper(Box::new(source::read_wallpaper(&b.infos))));
+            let _ = tx.unbounded_send(Msg::Wallpaper { wp: Box::new(source::read_wallpaper(&b.infos)), force: true });
             let _ = tx.unbounded_send(Msg::Changed(Vec::new()));
         });
         cx.notify();
@@ -625,15 +868,19 @@ struct FolderRules {
     sources_public: bool,
     ctrl: bool,
     shift: bool,
+    /// Alt or Ctrl+Shift was held at the drop: shortcuts to the files are made in the folder (issue 862).
+    links: bool,
 }
 
 /// A program (or a shortcut to one) is started with the files as its arguments. A shortcut to a folder takes them like a folder, by
-/// the same rules (`rules`): never in the read-only preview, never into the Public Desktop, copied out of the Public Desktop. Never
-/// elevated: a program that asks for administrator rights is not started from here.
+/// the same rules (`rules`): never in the read-only preview, never into the Public Desktop, copied out of the Public Desktop. A
+/// program that runs only as administrator is started with Windows' question, as File Explorer does (issue 7234).
 fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx: &mut Context<DesktopView>) {
     enum Outcome {
         Started,
         IntoFolder(PathBuf),
+        /// The program is a shell that would read a file's name as a command.
+        Unsafe(String),
         Failed(String),
     }
     let files_for_folder = files.clone();
@@ -655,16 +902,30 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
             let cwd = program.parent().map(PathBuf::from).unwrap_or_default();
             (program, String::new(), cwd)
         };
+        if let Err(e) = rf_win::dock::launch::only_names(&exe, &extra, &files) {
+            return Outcome::Unsafe(format!("{e:#}"));
+        }
         let mut cmd = std::process::Command::new(&exe);
         if !extra.trim().is_empty() {
-            cmd.raw_arg(extra);
+            cmd.raw_arg(&extra);
         }
         cmd.args(&files);
+        // (a console program's window stayed empty: issue 5824)
+        rf_win::stdhandles::drop_null_std_handles();
         if cwd.is_dir() {
-            cmd.current_dir(cwd);
+            cmd.current_dir(&cwd);
         }
         match cmd.spawn() {
             Ok(_) => Outcome::Started,
+            // a program that runs only as administrator: Windows asks, as for a double click (issue 7234)
+            Err(e) if rf_win::shell::needs_elevation(&e) && exe.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) => {
+                let names: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+                let line = format!("{extra} {}", rf_win::shell::command_line(&names));
+                match rf_win::shell::run_elevated_line(&exe, line.trim(), &cwd) {
+                    Ok(()) => Outcome::Started,
+                    Err(e) => Outcome::Failed(format!("{e:#}")),
+                }
+            }
             Err(e) => Outcome::Failed(e.to_string()),
         }
     };
@@ -678,11 +939,28 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
     cx.spawn(async move |this, cx| match rx.await.unwrap_or(Outcome::Failed("cancelled".into())) {
         Outcome::Started => {}
         Outcome::IntoFolder(dest) => {
+            let dest_public = rules.public_dir.as_deref().is_some_and(|p| policy::is_under(&dest, p));
+            // Alt or Ctrl+Shift: shortcuts in that folder, wherever a copy into it would be allowed (issue 862)
+            if rules.links {
+                if rf_win::dnd::is_invalid_drop_as(&files_for_folder, &dest, Transfer::Copy) {
+                    return;
+                }
+                match policy::links_into_folder(rules.read_only, dest_public) {
+                    Ok(()) => {
+                        if let Err(e) = cx.background_spawn(async move { crate::ops::make_shortcuts(&files_for_folder, &dest) }).await {
+                            let _ = this.update(cx, |v, cx| v.say_not_made(&e, cx));
+                        }
+                    }
+                    Err(why) => {
+                        let _ = this.update(cx, |v, cx| v.refuse(why, cx));
+                    }
+                }
+                return;
+            }
             if rf_win::dnd::is_invalid_drop(&files_for_folder, &dest) {
                 return;
             }
             let default = crate::ops::drop_transfer(&files_for_folder, &dest, rules.ctrl, rules.shift);
-            let dest_public = rules.public_dir.as_deref().is_some_and(|p| policy::is_under(&dest, p));
             match policy::into_folder(rules.read_only, rules.sources_public, dest_public, default) {
                 Ok(kind) => {
                     cx.update(|cx| crate::status_center::transfer(cx, kind, files_for_folder, dest));
@@ -692,10 +970,56 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
                 }
             }
         }
+        Outcome::Unsafe(why) => {
+            log::warn!("desktop: the files were not handed to the program: {why}");
+            let _ = this.update(cx, |v, cx| v.say(t!("Bu dosya adı komut satırı programına verilmedi: program onu komut olarak okurdu."), cx));
+        }
         Outcome::Failed(why) => {
             log::warn!("desktop: could not hand the files to the program: {why}");
             let _ = this.update(cx, |v, cx| v.say(t!("Program başlatılamadı. Yönetici izni gerekiyor olabilir."), cx));
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use rf_core::desktop::geom::{Rect, Size};
+    use rf_core::desktop::grid::Grid;
+    use rf_core::desktop::items::ItemId;
+    use rf_core::desktop::layout::{Listing, MonitorSpec};
+    use rf_core::desktop::store::Store;
+
+    #[test]
+    fn moving_item_from_primary_to_secondary_monitor_removes_it_from_primary_view() {
+        let specs = vec![
+            MonitorSpec { device: "PRIMARY".into(), size: Size::new(2560, 1440), scale_percent: 100, work: Rect::new(0, 0, 2560, 1400), primary: true, rect: Rect::new(0, 0, 2560, 1440) },
+            MonitorSpec { device: "SECONDARY".into(), size: Size::new(1920, 1080), scale_percent: 100, work: Rect::new(0, 0, 1920, 1040), primary: false, rect: Rect::new(2560, 0, 4480, 1080) },
+        ];
+        let mut store = Store::default();
+        store.set_auto_arrange(false);
+        let id = ItemId::user("note.txt");
+        let shown = vec![id.clone()];
+        let listing = Listing { shown: &shown, kept: &[], complete: true };
+
+        // Both monitor views start resolved: note.txt is on primary (monitor 0).
+        let mut primary_resolved = store.resolve(&specs, listing, 100);
+        let mut secondary_resolved = store.resolve(&specs, listing, 100);
+        assert_eq!(primary_resolved.placed[&id].monitor, 0);
+        assert_eq!(secondary_resolved.placed[&id].monitor, 0);
+
+        // User drags note.txt onto secondary (monitor 1) at the same local cell coordinates (delta == (0, 0)).
+        let p = secondary_resolved.placed[&id];
+        let src_grid = Grid::new(specs[p.monitor].work, store.metrics_at(specs[p.monitor].scale_percent));
+        let r = src_grid.cell_rect(p.cell).offset(p.dx, p.dy);
+        assert_ne!(p.monitor, 1);
+        secondary_resolved.placed.remove(&id);
+        store.drop_item(&specs, &mut secondary_resolved, &id, 1, r.left, r.top);
+        assert_eq!(secondary_resolved.placed[&id].monitor, 1);
+
+        // Peer refresh recomputes primary view against shared store: primary no longer keeps note.txt.
+        primary_resolved = store.resolve(&specs, listing, 101);
+        assert_eq!(primary_resolved.placed[&id].monitor, 1);
+        assert_eq!(secondary_resolved.placed[&id].monitor, 1);
+    }
 }

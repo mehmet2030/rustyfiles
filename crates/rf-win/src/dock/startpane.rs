@@ -11,6 +11,16 @@
 
 /// The result list's width while the pane stands beside it, logical px (the panel is 642 wide: the pane has the rest).
 pub const LIST_W: f32 = 296.0;
+/// Under this width the pane's rows leave out the keys beside their words: "Ctrl+Shift+Enter" alone filled a row there.
+pub const KEYS_MIN_W: f32 = 280.0;
+
+/// The result list's width in a panel `panel` px wide: [`LIST_W`], and in a narrower panel (Start's size 85 or 70 %, or one made
+/// narrower for its place) the same share of it. The list kept its 296 px there, so at 70 % the pane had about 150 px left and its
+/// words were cut to nothing.
+pub fn list_w(panel: f32) -> f32 {
+    let full = super::startpage::PANEL_W;
+    if panel >= full { LIST_W } else { (LIST_W * panel / full).round() }
+}
 /// The picture at the head of the pane.
 pub const ICON: f32 = 56.0;
 /// A row of the pane: an action, or a line of the app's jump list.
@@ -33,6 +43,8 @@ pub enum Kind {
     Web,
     /// A page of Windows' Settings or a Control Panel tool.
     Setting,
+    /// The answer to a typed calculation: opening it copies it.
+    Answer,
     /// The row that starts the main app in the background (the file index lives there).
     StartMain,
 }
@@ -50,6 +62,8 @@ pub enum Act {
     UnpinStart,
     /// Add the app to the dock's own pins.
     PinDock,
+    /// Remove the app from the dock's own pins.
+    UnpinDock,
     /// Windows' page of installed apps, where it is removed.
     Uninstall,
     /// Windows' "Open with" dialog.
@@ -65,6 +79,15 @@ pub struct Facts {
     pub has_program: bool,
     /// An app: it is among the panel's pinned apps.
     pub pinned_start: bool,
+    /// An app: it is among the dock's pinned apps (or the left island's launchers).
+    pub pinned_dock: bool,
+    /// An app: it cannot be pinned to the dock (no launchable shortcut, executable, or package identity), so `PinDock` is hidden.
+    pub no_dock_pin: bool,
+    /// An app: it is a shortcut pinned to Start (issue 4730), nothing that is installed, so `Uninstall` is hidden.
+    pub shortcut: bool,
+    /// A file, a folder or a program file: an installed app is that very program (or, for a program file, bears its
+    /// name), so it can be pinned in Start as that app. An app result needs no such permission: it always can pin.
+    pub pin_start: bool,
 }
 
 /// The actions of a result, top to bottom.
@@ -76,15 +99,42 @@ pub fn actions(kind: Kind, f: Facts) -> Vec<Act> {
                 v.push(Act::Location);
             }
             v.push(if f.pinned_start { Act::UnpinStart } else { Act::PinStart });
-            v.push(Act::PinDock);
-            v.push(Act::Uninstall);
+            if f.pinned_dock {
+                v.push(Act::UnpinDock);
+            } else if !f.no_dock_pin {
+                v.push(Act::PinDock);
+            }
+            if !f.shortcut {
+                v.push(Act::Uninstall);
+            }
             v
         }
-        Kind::Program => vec![Act::Open, Act::Admin, Act::Location, Act::CopyPath],
-        Kind::File => vec![Act::Open, Act::OpenWith, Act::Location, Act::CopyPath],
-        Kind::Folder => vec![Act::Open, Act::Location, Act::CopyPath],
+        Kind::Program => {
+            let mut v = vec![Act::Open, Act::Admin, Act::Location];
+            if f.pin_start {
+                v.push(if f.pinned_start { Act::UnpinStart } else { Act::PinStart });
+            }
+            v.push(Act::CopyPath);
+            v
+        }
+        Kind::File => {
+            let mut v = vec![Act::Open, Act::OpenWith, Act::Location];
+            if f.pin_start {
+                v.push(if f.pinned_start { Act::UnpinStart } else { Act::PinStart });
+            }
+            v.push(Act::CopyPath);
+            v
+        }
+        Kind::Folder => {
+            let mut v = vec![Act::Open, Act::Location];
+            if f.pin_start {
+                v.push(if f.pinned_start { Act::UnpinStart } else { Act::PinStart });
+            }
+            v.push(Act::CopyPath);
+            v
+        }
         Kind::Link => vec![Act::Open, Act::CopyLink],
-        Kind::Web | Kind::Setting | Kind::StartMain => vec![Act::Open],
+        Kind::Web | Kind::Setting | Kind::Answer | Kind::StartMain => vec![Act::Open],
     }
 }
 
@@ -110,7 +160,7 @@ pub fn enter_act(ctrl: bool, shift: bool) -> Act {
 /// Whether an action is drawn apart from the ones before it (a thin line over it): the first that changes something lasting, and
 /// removal.
 pub fn starts_group(actions: &[Act], ix: usize) -> bool {
-    let lasting = |a: Act| matches!(a, Act::PinStart | Act::UnpinStart | Act::PinDock);
+    let lasting = |a: Act| matches!(a, Act::PinStart | Act::UnpinStart | Act::PinDock | Act::UnpinDock);
     match actions.get(ix) {
         Some(Act::Uninstall) => true,
         Some(a) if lasting(*a) => ix > 0 && !lasting(actions[ix - 1]),
@@ -158,8 +208,8 @@ mod tests {
 
     #[test]
     fn opening_is_always_first_and_every_kind_has_it() {
-        for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::StartMain] {
-            for f in [Facts::default(), Facts { has_program: true, pinned_start: true }] {
+        for kind in [Kind::App, Kind::Program, Kind::File, Kind::Folder, Kind::Link, Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
+            for f in [Facts::default(), Facts { has_program: true, pinned_start: true, pinned_dock: true, no_dock_pin: false, shortcut: false, pin_start: true }] {
                 let a = actions(kind, f);
                 assert_eq!(a[0], Act::Open, "{kind:?}");
                 let unique: std::collections::HashSet<Act> = a.iter().copied().collect();
@@ -170,10 +220,22 @@ mod tests {
 
     #[test]
     fn an_app_offers_its_folder_only_when_it_has_a_program_and_pins_by_what_it_is_now() {
-        let classic = actions(Kind::App, Facts { has_program: true, pinned_start: false });
+        let classic = actions(Kind::App, Facts { has_program: true, pinned_start: false, ..Default::default() });
         assert_eq!(classic, [Act::Open, Act::Admin, Act::Location, Act::PinStart, Act::PinDock, Act::Uninstall]);
-        let packaged = actions(Kind::App, Facts { has_program: false, pinned_start: true });
+        let packaged = actions(Kind::App, Facts { has_program: false, pinned_start: true, ..Default::default() });
         assert_eq!(packaged, [Act::Open, Act::Admin, Act::UnpinStart, Act::PinDock, Act::Uninstall]);
+        let dock_pinned = actions(Kind::App, Facts { has_program: true, pinned_start: true, pinned_dock: true, ..Default::default() });
+        assert_eq!(dock_pinned, [Act::Open, Act::Admin, Act::Location, Act::UnpinStart, Act::UnpinDock, Act::Uninstall]);
+        assert!(starts_group(&dock_pinned, 3) && !starts_group(&dock_pinned, 4) && starts_group(&dock_pinned, 5));
+        let dock_only = actions(Kind::App, Facts { has_program: false, pinned_start: false, pinned_dock: true, ..Default::default() });
+        assert_eq!(dock_only, [Act::Open, Act::Admin, Act::PinStart, Act::UnpinDock, Act::Uninstall]);
+        assert!(starts_group(&dock_only, 2) && !starts_group(&dock_only, 3) && starts_group(&dock_only, 4));
+        let unpinnable = actions(Kind::App, Facts { has_program: false, pinned_start: false, pinned_dock: false, no_dock_pin: true, ..Default::default() });
+        assert!(!unpinnable.contains(&Act::PinDock));
+        let pinned_even_if_flag = actions(Kind::App, Facts { has_program: false, pinned_start: false, pinned_dock: true, no_dock_pin: true, ..Default::default() });
+        assert!(pinned_even_if_flag.contains(&Act::UnpinDock));
+        let shortcut = actions(Kind::App, Facts { has_program: true, pinned_start: true, shortcut: true, ..Default::default() });
+        assert_eq!(shortcut, [Act::Open, Act::Admin, Act::Location, Act::UnpinStart, Act::PinDock], "nothing to uninstall");
         // removal is last, and apart
         assert_eq!(*classic.last().unwrap(), Act::Uninstall);
         assert!(starts_group(&classic, classic.len() - 1));
@@ -191,11 +253,19 @@ mod tests {
         assert!(!is_program_ext("txt") && !is_program_ext("") && !is_program_ext("lnk") && !is_program_ext("msi"));
         assert_eq!(actions(Kind::Folder, Facts::default()), [Act::Open, Act::Location, Act::CopyPath]);
         assert_eq!(actions(Kind::Link, Facts::default()), [Act::Open, Act::CopyLink]);
-        for kind in [Kind::Web, Kind::Setting, Kind::StartMain] {
+        for kind in [Kind::Web, Kind::Setting, Kind::Answer, Kind::StartMain] {
             assert_eq!(actions(kind, Facts::default()), [Act::Open]);
         }
         let file = actions(Kind::File, Facts::default());
         assert!((0..file.len()).all(|i| !starts_group(&file, i)), "nothing lasting among a file's actions");
+        // a file or program that is an installed app can be pinned in Start as that app, and then the pin row begins a group
+        let pinned_file = Facts { pin_start: true, pinned_start: true, ..Default::default() };
+        assert_eq!(actions(Kind::Program, pinned_file), [Act::Open, Act::Admin, Act::Location, Act::UnpinStart, Act::CopyPath]);
+        assert_eq!(actions(Kind::File, pinned_file), [Act::Open, Act::OpenWith, Act::Location, Act::UnpinStart, Act::CopyPath]);
+        assert_eq!(actions(Kind::Folder, pinned_file), [Act::Open, Act::Location, Act::UnpinStart, Act::CopyPath]);
+        assert!(starts_group(&actions(Kind::File, pinned_file), 3));
+        let unpinned_file = Facts { pin_start: true, ..Default::default() };
+        assert_eq!(actions(Kind::File, unpinned_file)[3], Act::PinStart);
     }
 
     #[test]
@@ -245,5 +315,18 @@ mod tests {
         let pane = super::super::startpage::PANEL_W - LIST_W;
         assert!(pane >= 320.0, "room for an action with its keys beside it: {pane}");
         assert!(LIST_W >= 260.0, "room for a result's name");
+    }
+
+    #[test]
+    fn a_small_start_shares_its_width_too() {
+        use super::super::startpage::{SIZE_CHOICES, dims};
+        for size in SIZE_CHOICES {
+            let w = dims(size).w;
+            let (list, pane) = (list_w(w), w - list_w(w));
+            assert!(list >= 200.0 && pane >= 230.0, "{size} %: list {list}, pane {pane}");
+            assert_eq!(size >= 85, pane >= KEYS_MIN_W, "{size} %: the keys beside the actions, pane {pane}");
+        }
+        assert_eq!(list_w(dims(100).w), LIST_W);
+        assert_eq!(list_w(dims(145).w), LIST_W);
     }
 }

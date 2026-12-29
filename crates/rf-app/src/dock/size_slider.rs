@@ -1,5 +1,5 @@
 //! The Dock page's size slider: the app's own slider control (`settings_view::slider_for`, the one the HyperGlass sliders use) over the
-//! positions 0..=15 (%75 to %150 in steps of %5), the value as a percentage beside it and a small "Sıfırla" that goes back to %100.
+//! positions 0..=20 (%50 to %150 in steps of %5), the value as a percentage beside it and a small "Sıfırla" that goes back to %100.
 //!
 //! WHAT A STEP DOES. It sets the size in the settings in memory (so the page and everything else in this process shows it at once) and
 //! lets `settings::update_live` write the file once the steps have settled, as every slider does. Besides, it sends the number itself to
@@ -15,8 +15,8 @@ use std::rc::Rc;
 use std::sync::{Condvar, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui_kit::component::h_flex;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::h_flex;
 use rf_win::dock::size_live::{self as live, Msg, Outbox};
 
 use super::size_pref::DockSizePref;
@@ -38,7 +38,7 @@ pub(crate) fn control(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
         .gap_3()
         .items_center()
         .child(slider)
-        .child(div().w(px(44.)).flex_shrink_0().text_right().text_sm().text_color(p.text_secondary).child(value.percent_text(crate::i18n::is_tr())))
+        .child(div().w(px(44.)).flex_shrink_0().text_right().text_sm().text_color(p.text_secondary).child(value.percent_text()))
         .child(button("dock-size-reset", p, t!("Sıfırla"), |_, cx| reset(cx)))
         .into_any_element()
 }
@@ -148,7 +148,7 @@ fn deliver(m: Msg) {
 
 #[cfg(test)]
 mod tests {
-    // (not `super::*`: the glob of gpui_kit up there brings a `test` of its own that would shadow `#[test]`)
+    // Explicit imports keep GPUI's test attribute from shadowing #[test].
     use super::{DockSizePref, SLIDER_ID, next_stamp, reset_does_anything, spec};
 
     #[test]
@@ -171,10 +171,10 @@ mod tests {
     #[test]
     fn the_slider_covers_the_whole_range_in_steps_of_five_percent() {
         let spec = spec();
-        assert_eq!(spec.max, 15);
-        assert_eq!(DockSizePref::at_position(0).permille(), 750);
+        assert_eq!(spec.max, 20);
+        assert_eq!(DockSizePref::at_position(0).permille(), 500);
         assert_eq!(DockSizePref::at_position(spec.max).permille(), 1500);
-        assert_eq!(DockSizePref::at_position(2), DockSizePref::default());
+        assert_eq!(DockSizePref::at_position(7), DockSizePref::default());
         assert!(spec.release.is_some(), "the end of a drag is what the dock waits for");
         assert!(spec.big > 0 && spec.big <= spec.max);
         assert!(SLIDER_ID > 4, "the HyperGlass sliders are 0..=4");

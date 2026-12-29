@@ -108,6 +108,31 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf)
 }
 
+/// True when `dir` lies inside a Sandboxie sandbox folder (issue 4241). Sandboxie keeps a box
+/// under a folder named Sandbox and maps each drive under the box as drive and its letter and
+/// the profile as user and current. A Git program started with such a folder as its working
+/// folder is forced into the sandbox and shows a console window there even though it was
+/// started without one. The background status read therefore skips these folders. A sandbox
+/// root with another name is not recognised.
+pub fn in_sandboxie_sandbox(dir: &Path) -> bool {
+    let parts: Vec<String> = dir
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(p) => Some(p.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    parts.iter().enumerate().any(|(i, p)| {
+        p == "sandbox"
+            && [2usize, 3].iter().any(|&skip| {
+                let at = i + skip;
+                (parts.get(at).is_some_and(|p| p == "drive")
+                    && parts.get(at + 1).is_some_and(|p| p.len() == 1 && p.bytes().all(|b| b.is_ascii_alphabetic())))
+                    || (parts.get(at).is_some_and(|p| p == "user") && parts.get(at + 1).is_some_and(|p| p == "current"))
+            })
+    })
+}
+
 /// What a repository's own settings need before git may look at its files.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RepoOverrides {
@@ -248,8 +273,10 @@ fn git_cmd(root: &Path) -> Result<Command> {
     Ok(c)
 }
 
+// Matching lists an ignored folder itself without walking everything inside it. Traditional walked
+// large ignored folders on every scan and took about 28 seconds in issue 2569.
 const STATUS: [&str; 7] =
-    ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignored=traditional", "--ignore-submodules=dirty"];
+    ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=dirty"];
 
 /// Added to [`STATUS`] in a partial clone. 1.0 is git's way to write 100% without a `%`, which a chosen program is not given.
 const EXACT_RENAMES: &str = "--find-renames=1.0";
@@ -258,6 +285,10 @@ const EXACT_RENAMES: &str = "--find-renames=1.0";
 /// Errors when git is not installed or the command fails. A submodule counts as changed when another commit is checked out in it,
 /// not when its files are: to tell, git would run status inside it, with filters of its own that cannot be named from here.
 pub fn status(repo_root: &Path) -> Result<GitStatus> {
+    // (issue 4241: no Git program may start inside a Sandboxie sandbox folder from here)
+    if in_sandboxie_sandbox(repo_root) {
+        bail!("git status is skipped inside a Sandboxie sandbox folder (issue 4241)");
+    }
     let o = repo_overrides(repo_root)?;
     let mut c = git_read(repo_root);
     c.args(o.args).args(STATUS);
@@ -638,7 +669,8 @@ fn switch_to(root: &Path, target: &Target, force: bool) -> Result<()> {
     let err = String::from_utf8_lossy(&out.stderr);
     let err = err.trim();
     if err.contains("overwritten") || err.contains("would be lost") {
-        bail!("Dal değiştirilemedi: yerel değişiklikler çakışıyor. Değişiklikleri saklayın ya da atın.\n{err}");
+        // (in the interface's language; `git_ui` knows this case by the same translated sentence)
+        bail!("{}\n{err}", crate::tr::tr("Dal değiştirilemedi: yerel değişiklikler çakışıyor. Değişiklikleri saklayın ya da atın."));
     }
     bail!(crate::tr::tr("Dal değiştirilemedi: {error}").replace("{error}", err))
 }
@@ -872,7 +904,9 @@ pub fn push(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     c.args(["push", "--progress"]);
     if upstream_of(root, &branch).is_none() {
         let remote = remotes.iter().find(|r| *r == "origin").unwrap_or(&remotes[0]);
-        c.args(["-u", remote, &branch]);
+        // (after `--`: both names are the repository's, and one that starts with a dash was read as an option that names a program;
+        // reported privately)
+        c.args(["-u", "--", remote, &branch]);
     }
     run_streaming(c, "git push", on_progress)
 }
@@ -895,7 +929,7 @@ pub fn remote_url(root: &Path) -> Option<String> {
     let out = if git_program::may_use_shell() {
         run_git(root, &["config", "--get", &format!("remote.{name}.url")])
     } else {
-        run_git(root, &["remote", "get-url", name])
+        run_git(root, &["remote", "get-url", "--", name])
     };
     let out = out.ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -963,7 +997,7 @@ pub fn clone(url: &str, dest_parent: &Path, on_progress: &mut dyn FnMut(&str)) -
     }
     let last = url.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or("");
     let name = last.strip_suffix(".git").unwrap_or(last);
-    let name = if name.is_empty() { "repo" } else { name };
+    let name = if matches!(name, "" | "." | "..") { "repo" } else { name };
     std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context(crate::tr::tr("Hedef klasör oluşturulamadı")))?;
     let mut c = git_cmd(dest_parent)?;
     // (a repository named "remote" is one wslgit would take for a command, see `git_program`; "./remote" is not)
@@ -988,7 +1022,8 @@ pub struct Commit {
 /// `git log -1` for `path` (or HEAD when `None`). `None` when there is no such commit.
 pub fn last_commit(root: &Path, path: Option<&Path>) -> Option<Commit> {
     let mut c = git_read(root);
-    c.args(["log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]);
+    // (a name is no pattern: git took "a[1].txt" for "a1.txt" too, and gave whichever was changed last)
+    c.args(["--literal-pathspecs", "log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]);
     if let Some(p) = path {
         c.arg("--").arg(p);
     }
@@ -1518,6 +1553,12 @@ mod tests {
     }
 
     #[test]
+    fn status_does_not_walk_inside_ignored_folders() {
+        assert!(STATUS.contains(&"--ignored=matching"));
+        assert!(!STATUS.contains(&"--ignored=traditional"));
+    }
+
+    #[test]
     fn a_partial_clone_is_recognised() {
         for key in ["extensions.partialclone", "remote.o.promisor", "remote.o.partialclonefilter"] {
             assert!(overrides_from(format!("local\0{key}\0").as_bytes(), true).unwrap().partial, "{key}");
@@ -1984,6 +2025,21 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         assert_ne!(a.sha, head.sha);
         assert_eq!(last_commit(repo, Some(Path::new("yok.txt"))), None);
         assert_eq!(last_commit(&fx.tmp, None), None); // not a repo
+    }
+
+    #[test]
+    fn a_sandboxie_sandbox_folder_is_recognised_by_its_shape() {
+        // the folder from issue 4241 and the default layout with the user name before the box
+        assert!(in_sandboxie_sandbox(Path::new(r"E:\Sandbox\Comfy\drive\C\ComfyUI\ComfyUI")));
+        assert!(in_sandboxie_sandbox(Path::new(r"C:\Sandbox\someone\DefaultBox\drive\D\repo")));
+        assert!(in_sandboxie_sandbox(Path::new(r"C:\Sandbox\someone\DefaultBox\user\current\Documents\repo")));
+        assert!(in_sandboxie_sandbox(Path::new(r"e:\sandbox\comfy\drive\c")));
+        // a plain folder that is only named Sandbox keeps its Git status
+        assert!(!in_sandboxie_sandbox(Path::new(r"C:\Users\someone\Sandbox\repo")));
+        assert!(!in_sandboxie_sandbox(Path::new(r"C:\Sandbox\repo\src")));
+        assert!(!in_sandboxie_sandbox(Path::new(r"C:\work\drive\C\repo")));
+        // and the status read refuses before it starts any Git program there
+        assert!(status(Path::new(r"E:\Sandbox\Comfy\drive\C\ComfyUI")).is_err());
     }
 
     #[test]

@@ -51,6 +51,28 @@ pub fn resolve(path: &Path) -> anyhow::Result<ShortcutInfo> {
     }
 }
 
+/// The address a shortcut points at when it is an FTP site (`ftp://host/dir`). Such a shortcut names no path ([`resolve`] gives an
+/// empty target): Windows' "Add a network location" keeps the site only as an item of the shell.
+pub fn ftp_address(path: &Path) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{ILFree, SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING};
+    ensure_com();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        let w = wide(path);
+        file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
+        let pidl = link.GetIDList().ok().filter(|p| !p.is_null())?;
+        let name = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING).ok().map(|p| {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        });
+        ILFree(Some(pidl));
+        name.map(PathBuf::from).filter(|p| crate::ftp::is_ftp(p))
+    }
+}
+
 /// Creates (or overwrites) `link_path` (should end in `.lnk`) pointing at `target`.
 /// The working directory defaults to the target's folder (or the target itself for folders).
 pub fn create(link_path: &Path, target: &Path) -> anyhow::Result<()> {
@@ -64,6 +86,27 @@ pub fn create(link_path: &Path, target: &Path) -> anyhow::Result<()> {
             let dw = wide(d);
             let _ = link.SetWorkingDirectory(PCWSTR(dw.as_ptr()));
         }
+        let file: IPersistFile = link.cast()?;
+        let l = wide(link_path);
+        file.Save(PCWSTR(l.as_ptr()), true)?;
+    }
+    Ok(())
+}
+
+/// Creates (or overwrites) `link_path` pointing at a shell item that has no file of its own, named by its parsing name: an app of "All
+/// apps" (`shell:AppsFolder\<AppUserModelID>`, a packaged app such as Claude or Calculator). This is the shortcut Windows' own Start makes
+/// when such an app is dragged onto the desktop: it holds the item's ID list, and opening it starts the app.
+pub fn create_for_item(link_path: &Path, parsing_name: &str) -> anyhow::Result<()> {
+    use windows::Win32::UI::Shell::{Common::ITEMIDLIST, ILFree, SHParseDisplayName};
+    ensure_com();
+    unsafe {
+        let name = wide(Path::new(parsing_name));
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        SHParseDisplayName(PCWSTR(name.as_ptr()), None, &mut pidl, 0, None)?;
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let set = link.SetIDList(pidl);
+        ILFree(Some(pidl));
+        set?;
         let file: IPersistFile = link.cast()?;
         let l = wide(link_path);
         file.Save(PCWSTR(l.as_ptr()), true)?;
@@ -106,6 +149,60 @@ fn load_link(path: &Path) -> anyhow::Result<(IShellLinkW, IPersistFile)> {
     }
 }
 
+/// The target name and folder bit for an Open/Save filter. Use the attributes recorded in the link so that listing a
+/// desktop full of shortcuts never has to visit their targets (which may be on disconnected drives).
+pub fn filter_target(path: &Path) -> Option<(PathBuf, bool)> {
+    let (link, _file) = load_link(path).ok()?;
+    let mut buf = vec![0u16; 32768];
+    let mut fd = WIN32_FIND_DATAW::default();
+    if unsafe { link.GetPath(&mut buf, &mut fd, 0) }.is_ok() {
+        let target = from_wide(&buf);
+        if !target.is_empty() {
+            return Some((target.into(), fd.dwFileAttributes & rf_core::entry::attrs::DIRECTORY != 0));
+        }
+    }
+    // A shell folder such as This PC, a library or a phone can have only an ID list (PR 7663).
+    // Ask about that item, without resolving the link or probing an ordinary file-system target.
+    use windows::Win32::System::SystemServices::SFGAO_FOLDER;
+    let attrs = unsafe { linked_item(&link)?.GetAttributes(SFGAO_FOLDER).ok()? };
+    attrs.contains(SFGAO_FOLDER).then(|| (PathBuf::new(), true))
+}
+
+fn linked_item(link: &IShellLinkW) -> Option<windows::Win32::UI::Shell::IShellItem> {
+    use windows::Win32::UI::Shell::{ILFree, SHCreateItemFromIDList};
+    unsafe {
+        let pidl = link.GetIDList().ok().filter(|p| !p.is_null())?;
+        let item = SHCreateItemFromIDList(pidl);
+        ILFree(Some(pidl));
+        item.ok()
+    }
+}
+
+/// Open a shortcut with no file-system path as a shell folder, only when the user opens the link.
+/// Keep the target's ID list for devices whose parsing name alone cannot be opened again.
+pub fn virtual_folder(path: &Path) -> Option<crate::shellfolder::Place> {
+    let (link, _file) = load_link(path).ok()?;
+    let place = crate::shellfolder::browsable_item(&linked_item(&link)?)?;
+    place.fs_path.is_none().then_some(place)
+}
+
+/// The desktop-absolute parsing name of a `.lnk` target's ID list (for shell targets such as `::{2559A1F3-...}` that have no
+/// file-system path), when readable.
+pub(crate) fn target_parsing_name(path: &Path) -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING};
+    let (link, _file) = load_link(path).ok()?;
+    unsafe {
+        let pidl = link.GetIDList().ok()?;
+        let name = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
+        CoTaskMemFree(Some(pidl as *const _));
+        let raw = name.ok()?;
+        let s = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const _));
+        s
+    }
+}
+
 /// Reads everything the Shortcut tab shows from a `.lnk` file.
 pub fn details(path: &Path) -> anyhow::Result<Details> {
     let (link, _file) = load_link(path)?;
@@ -138,6 +235,7 @@ pub fn details(path: &Path) -> anyhow::Result<Details> {
 /// The target is only replaced when it changed and is not empty, so links to non-file-system items
 /// (whose target is an ID list) keep it.
 pub fn save(path: &Path, d: &Details) -> anyhow::Result<()> {
+    crate::fileops::refuse_look_alike(path)?;
     let (link, file) = load_link(path)?;
     unsafe {
         let mut buf = vec![0u16; 32768];
@@ -169,6 +267,57 @@ pub fn save(path: &Path, d: &Details) -> anyhow::Result<()> {
 /// `rf_core::hotkey`, where they are tested; this is the name the Properties window has always called.
 pub fn hotkey_text(hotkey: u16) -> String {
     rf_core::hotkey::text(hotkey)
+}
+
+/// Makes the shortcuts (its path, what it opens) that [`create`] was refused for want of rights, in folders such as `C:\Program Files`
+/// (issue 7547). They are written in a temporary folder and Windows' own copy brings them to their place, so it asks for
+/// administrator rights, once for each folder. Returns those that are there now and the first error; a "No" from the user is none.
+/// Blocks until the user has answered: worker thread only.
+pub fn create_asking(refused: &[(PathBuf, PathBuf)]) -> (Vec<PathBuf>, Option<anyhow::Error>) {
+    static RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("rustyfiles-links-{}-{run}", std::process::id()));
+    let mut failed = None;
+    let mut made = Vec::new();
+    for (n, (dir, links)) in by_folder(refused).into_iter().enumerate() {
+        let from = base.join(n.to_string());
+        let done = (|| -> anyhow::Result<()> {
+            std::fs::create_dir_all(&from)?;
+            let mut files = Vec::new();
+            for (link, target) in &links {
+                let file = from.join(link.file_name().unwrap_or_default());
+                create(&file, target)?;
+                files.push(file);
+            }
+            crate::fileops::copy_asking(&files, &dir)?;
+            Ok(())
+        })();
+        if let Err(e) = done {
+            failed.get_or_insert(e);
+        }
+        made.extend(links.into_iter().map(|(link, _)| link).filter(|l| l.exists()));
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    (made, failed)
+}
+
+/// Shortcuts grouped by the folder they belong in, in the order they came. Pure.
+fn by_folder(links: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> {
+    let mut out: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> = Vec::new();
+    for l in links {
+        let Some(dir) = l.0.parent() else { continue };
+        match out.iter_mut().find(|(d, _)| d == dir) {
+            Some((_, v)) => v.push(l.clone()),
+            None => out.push((dir.to_path_buf(), vec![l.clone()])),
+        }
+    }
+    out
+}
+
+pub fn is_access_denied(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| e.code() == windows::Win32::Foundation::E_ACCESSDENIED)
+        || format!("{err:#}").contains("0x80070005")
 }
 
 #[cfg(test)]
@@ -275,5 +424,25 @@ mod tests {
         assert!(info.args.is_empty());
         assert!(same(&info.working_dir, &dir), "{:?} vs {:?}", info.working_dir, dir);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One question for each folder, and the shortcuts keep their order (issue 7547).
+    #[test]
+    fn refused_shortcuts_are_grouped_by_folder() {
+        let l = |a: &str| (PathBuf::from(a), PathBuf::from(r"C:\x\t.exe"));
+        let got = by_folder(&[l(r"C:\A\1.lnk"), l(r"C:\B\2.lnk"), l(r"C:\A\3.lnk")]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], (PathBuf::from(r"C:\A"), vec![l(r"C:\A\1.lnk"), l(r"C:\A\3.lnk")]));
+        assert_eq!(got[1].1, vec![l(r"C:\B\2.lnk")]);
+    }
+
+    #[test]
+    fn access_denied_detection() {
+        let e = anyhow::Error::new(windows::core::Error::from(windows::Win32::Foundation::E_ACCESSDENIED));
+        assert!(is_access_denied(&e));
+        let txt = anyhow::anyhow!("IPersistFile::Save failed (0x80070005)");
+        assert!(is_access_denied(&txt));
+        let other = anyhow::anyhow!("not found");
+        assert!(!is_access_denied(&other));
     }
 }

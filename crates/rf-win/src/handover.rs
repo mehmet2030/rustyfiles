@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE};
 use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
-use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe};
+use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::{HRESULT, PCWSTR};
 
@@ -409,7 +409,7 @@ pub fn serve_with(app: &str, gate: &'static Gate, on_message: impl Fn(String, Ac
                     CreateNamedPipeW(
                         PCWSTR(w.as_ptr()),
                         PIPE_ACCESS_DUPLEX,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                         PIPE_UNLIMITED_INSTANCES,
                         4096,
                         64 * 1024,
@@ -502,9 +502,15 @@ enum Sent {
 }
 
 fn open_pipe(w: &[u16], access: u32) -> Result<HANDLE, HRESULT> {
-    unsafe {
+    let h = unsafe {
         CreateFileW(PCWSTR(w.as_ptr()), access, FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None).map_err(|e| e.code())
+    }?;
+    // a pipe of this name served by another account is no first instance of ours: nothing goes to it (`server_is_this_user`)
+    if !crate::single_instance::server_is_this_user(h) {
+        let _ = unsafe { CloseHandle(h) };
+        return Err(windows::Win32::Foundation::E_FAIL);
     }
+    Ok(h)
 }
 
 /// Lets the first instance (the server of the pipe) take the foreground. This process was started by whoever is in front (Explorer,

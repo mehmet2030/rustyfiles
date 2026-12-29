@@ -11,6 +11,11 @@
 //!    frame as it is and stays what it was.
 //! 3. the shell, for places and for everything the above cannot read.
 //! 4. the icon a window has set itself, LAST: it is the 32 px `WM_GETICON` picture of a program that may have a big one in its file.
+//!    It LEADS when it is not the program's picture and the app has one window: Windows' taskbar draws the window's icon, and some
+//!    programs host a whole other app in a window of their runtime (a WeChat mini program's own logo is set on the WeChat web engine's
+//!    window; its file's icon is the generic engine one the dock used to draw). A group of several windows is pictured after the app,
+//!    as the taskbar's group button is. The two are compared at a small size: equal pictures keep the program's frames above, which
+//!    have more pixels than a window's 32 px icon.
 //!
 //! Blocking (the disk, the shell): a worker thread only.
 
@@ -71,8 +76,20 @@ pub fn rank(srcs: &[IconSource]) -> Vec<usize> {
     order
 }
 
-/// Loads the icon of the first source of `srcs` (in [`rank`] order) that gives a picture, for the biggest of `sizes` (ascending), and
-/// returns one picture per size.
+/// The size two pictures are compared at: the sizes a window sets its icon in, without the detail that differs only because one tool
+/// rendered the logo and another did not.
+const COMPARE_PX: u32 = 32;
+
+fn visible(raw: &Bgra) -> bool {
+    raw.data.chunks_exact(4).any(|pixel| pixel[3] != 0)
+}
+
+fn is_office_host(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("soffice.bin"))
+}
+
+/// Loads the icon of the first source of `srcs` (in [`rank`] order, but with a window's own icon first when it is not the program's
+/// picture) that gives a picture, for the biggest of `sizes` (ascending), and returns one picture per size.
 pub fn load_levels(srcs: &[IconSource], sizes: &[u32]) -> anyhow::Result<Loaded> {
     load_levels_with(srcs, sizes, fetch)
 }
@@ -82,8 +99,11 @@ pub fn load_levels(srcs: &[IconSource], sizes: &[u32]) -> anyhow::Result<Loaded>
 fn load_levels_with(srcs: &[IconSource], sizes: &[u32], get: impl Fn(&IconSource, u32) -> anyhow::Result<(Bgra, Used)>) -> anyhow::Result<Loaded> {
     let need = sizes.iter().copied().max().ok_or_else(|| anyhow::anyhow!("no size asked for"))?;
     let mut first_error = None;
-    for i in rank(srcs) {
+    for i in order(srcs) {
         match get(&srcs[i], need) {
+            Ok((raw, _)) if !visible(&raw) => {
+                first_error.get_or_insert_with(|| anyhow::anyhow!("transparent dock icon"));
+            }
             Ok((raw, used)) => {
                 let native_px = raw.width.max(raw.height);
                 return Ok(Loaded { levels: super::resample::levels(&raw, sizes), used, native_px, source: i });
@@ -95,6 +115,94 @@ fn load_levels_with(srcs: &[IconSource], sizes: &[u32], get: impl Fn(&IconSource
         }
     }
     Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no icon source")))
+}
+
+/// [`rank`], but with the first window whose icon is its own moved to the front: Windows' taskbar draws the window's icon, so a mini
+/// program hosted in a web engine's window shows the mini program's logo, not the engine's. Public so the probe counts the order the
+/// dock loads in.
+pub fn order(srcs: &[IconSource]) -> Vec<usize> {
+    let mut order = rank(srcs);
+    if srcs.iter().any(|s| matches!(s, IconSource::File(p) | IconSource::Resource { file: p, .. } if is_office_host(p))) {
+        order.sort_by_key(|&i| !matches!(srcs[i], IconSource::Window(_)));
+        return order;
+    }
+    if let Some(own) = own_window_icon(srcs) {
+        if let Some(at) = order.iter().position(|&i| i == own) {
+            order.remove(at);
+            order.insert(0, own);
+        }
+    }
+    order
+}
+
+/// The window in `srcs` whose icon is not the app's program picture, when the chain starts with the program itself and the app has
+/// one window. A group of several windows is pictured after the app, as the taskbar's group button is: the window in front must not
+/// stand for the rest (QQ's mini programs and its mini-program center would each lend their icon to QQ's button as they took the
+/// focus), while a lone window can be another app in a runtime's window (a WeChat mini program). A pin's chosen picture (issue 785)
+/// and a package's logo keep their place, and a web app's own icon resource is what its window sets too.
+fn own_window_icon(srcs: &[IconSource]) -> Option<usize> {
+    let windows: Vec<usize> = srcs.iter().enumerate().filter_map(|(i, s)| matches!(s, IconSource::Window(_)).then_some(i)).collect();
+    let [window] = windows.as_slice() else { return None };
+    let program = match srcs.first() {
+        Some(IconSource::File(p)) if is_program(p) => p,
+        _ => return None,
+    };
+    let h = match &srcs[*window] {
+        IconSource::Window(h) => *h,
+        _ => return None,
+    };
+    window_icon_differs(program, h).then_some(*window)
+}
+
+/// Whether the icon a window sets for itself is a different picture from its program's. A window with no icon of its own, or a
+/// program whose icon cannot be read, answers no (the program's frames are used as before).
+fn window_icon_differs(program: &Path, window: isize) -> bool {
+    let Some(own) = super::icons::window_icon(window, COMPARE_PX) else { return false };
+    differs_from_program(&own, |px| program_frame(program, 0, px))
+}
+
+// At 125 % a window can have a 40 px icon drawn like the program's 48 px frame, while its 32 px
+// frame is a different drawing (#2245). Only ask again when the first comparison would put the window first.
+fn differs_from_program(own: &Bgra, frame: impl Fn(u32) -> Option<Bgra>) -> bool {
+    let Some(app) = frame(COMPARE_PX) else { return false };
+    if !replaced_logo(own, &app) {
+        return false;
+    }
+    let need = own.width.max(own.height);
+    need <= app.width.max(app.height) || frame(need).is_none_or(|larger| replaced_logo(own, &larger))
+}
+
+/// Whether a window's icon is ANOTHER app's logo, not a variant of its program's: most of its pixels differ at [`COMPARE_PX`]. A
+/// variant leads to nothing but a blurrier picture: a window's icon has 32 or 48 px, the program's file 256, and the dock draws
+/// 60 to 90 (measured: Chrome's window icon, its profile picture's badge on the logo, differs from chrome.exe's on 36 % of the
+/// pixels, so a lone Chrome or Brave window drew its 48 px icon, blurred, until a second window brought the program's back:
+/// reported on Discord on 2026-12-13; a mini program's logo against its runtime's icon differed on 95 %). Pure.
+fn replaced_logo(a: &Bgra, b: &Bgra) -> bool {
+    let (a, b) = (super::resample::square(a, COMPARE_PX), super::resample::square(b, COMPARE_PX));
+    let differing = a.data.chunks_exact(4).zip(b.data.chunks_exact(4)).filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 24)).count();
+    // more than six pixels in ten
+    differing * 10 > 6 * (COMPARE_PX * COMPARE_PX) as usize
+}
+
+/// Whether two pictures are the same icon: at [`COMPARE_PX`], all but a few pixels are the same drawing. (Measured: one logo from a
+/// program's 32 px frame and from a window's 48 px one differed on 3 % of the pixels; a mini program's logo and its runtime's icon on
+/// 95 %.) Pure.
+#[cfg(test)]
+fn same_picture(a: &Bgra, b: &Bgra) -> bool {
+    let (a, b) = (super::resample::square(a, COMPARE_PX), super::resample::square(b, COMPARE_PX));
+    let mut differing = 0usize;
+    for (p, q) in a.data.chunks_exact(4).zip(b.data.chunks_exact(4)) {
+        if p.iter().zip(q).any(|(x, y)| x.abs_diff(*y) > 24) {
+            differing += 1;
+        }
+    }
+    // one pixel in ten: anti-aliasing and a frame's own size never add up to that, a replaced logo always does
+    differing * 10 <= (COMPARE_PX * COMPARE_PX) as usize
+}
+
+/// Whether a path names a program or a library whose icon is its own (not a picture chosen for a shortcut).
+fn is_program(p: &Path) -> bool {
+    matches!(ext_of(p).as_str(), "exe" | "dll" | "scr" | "cpl" | "ocx" | "mui")
 }
 
 /// One picture at exactly `px`, from the best source (the Start panel's tiles and the app menu, which draw an icon at one size).
@@ -109,14 +217,79 @@ fn shell_ask(need: u32) -> u32 {
     if need > SHELL_OK_PX { 256 } else { need }
 }
 
+/// An icon file on another computer, also one a pin saved by an earlier version still names: never opened, at any size
+/// (`folder_custom::icon_on_another_computer`).
+fn remote_resource(src: &IconSource) -> bool {
+    matches!(src, IconSource::Resource { file, .. } if crate::folder_custom::icon_on_another_computer(file, None))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirectExeCandidate<'a> {
+    Absolute(std::path::PathBuf),
+    KnownFolder(&'a str),
+}
+
+fn is_local_exe_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        && !crate::folder_custom::icon_on_another_computer(path, None)
+}
+
+fn parse_direct_exe_candidate(id: &str) -> Option<DirectExeCandidate<'_>> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') && trimmed.contains("}\\") {
+        let p = Path::new(trimmed);
+        return p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")).then_some(DirectExeCandidate::KnownFolder(trimmed));
+    }
+    let p = Path::new(trimmed);
+    is_local_exe_path(p).then(|| DirectExeCandidate::Absolute(p.to_path_buf()))
+}
+
+/// The local program file behind an "All apps" id that is a path.
+fn direct_exe_path(id: &str) -> Option<std::path::PathBuf> {
+    match parse_direct_exe_candidate(id)? {
+        DirectExeCandidate::Absolute(p) => p.is_file().then_some(p),
+        DirectExeCandidate::KnownFolder(raw) => {
+            let expanded = super::startpins::known_folder_id(raw)?;
+            let p = std::path::PathBuf::from(expanded);
+            (is_local_exe_path(&p) && p.is_file()).then_some(p)
+        }
+    }
+}
+
 /// The best picture one source has for an icon that needs `need` px, as it is stored (not resampled).
 pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
+    // The shared LibreOffice process is not the module launcher. Asking the shell
+    // for a .bin usually succeeds with a generic document instead of a logo.
+    if let IconSource::File(path) | IconSource::Resource { file: path, .. } = src
+        && is_office_host(path) {
+        anyhow::ensure!(!crate::folder_custom::icon_on_another_computer(path, None), "remote icon");
+        return fetch(&IconSource::File(path.with_file_name("soffice.exe")), need);
+    }
+    anyhow::ensure!(!remote_resource(src), "the icon file is on another computer");
     let shell = |used: Used| super::icons::raw_icon(src, shell_ask(need)).map(|b| (b, used));
     match src {
-        IconSource::Packaged(id) => match package_logo(id, need) {
-            Some(logo) => Ok((logo.bgra, Used::PackageAsset)),
-            None => shell(Used::Shell),
-        },
+        IconSource::Packaged(id) => {
+            if let Some(logo) = package_logo(id, need) {
+                return Ok((logo.bgra, Used::PackageAsset));
+            }
+            // The shell first: a shortcut in Start can have an icon of its own, which the program's file does not know. The file is
+            // read when the shell fails or does not answer in time.
+            match shell(Used::Shell) {
+                Ok(hit) => Ok(hit),
+                Err(e) => {
+                    if let Some(exe) = direct_exe_path(id)
+                        && let Some(bgra) = extract_icon_file(&exe, 0, need)
+                    {
+                        return Ok((bgra, Used::ProgramFrame));
+                    }
+                    Err(e)
+                }
+            }
+        }
         IconSource::File(p) if need > SHELL_OK_PX => match from_file(p, 0, need) {
             Some(r) => Ok(r),
             None => shell(Used::Shell),
@@ -135,6 +308,9 @@ pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
 /// shell could answer (a place, a program up to 48 px, a package whose files cannot be read). The probe counts with it, because the
 /// shell route needs the shell thread's window and is not worth starting to count. The size is the picture's own side.
 pub fn fetch_without_shell(src: &IconSource, need: u32) -> Option<(Used, u32)> {
+    if remote_resource(src) {
+        return None;
+    }
     match src {
         IconSource::Packaged(id) => package_logo(id, need).map(|l| (Used::PackageAsset, l.bgra.width)),
         IconSource::File(p) if need > SHELL_OK_PX => from_file(p, 0, need).map(|(b, u)| (u, b.width.max(b.height))),
@@ -156,6 +332,27 @@ fn from_file(p: &Path, index: i32, need: u32) -> Option<(Bgra, Used)> {
         "exe" | "dll" | "scr" | "cpl" | "ocx" | "mui" => program_frame(p, index, need).map(|b| (b, Used::ProgramFrame)),
         _ => None,
     }
+}
+
+/// Extracts an icon directly from a local `.ico`, `.exe`, `.dll`, or picture file without going through
+/// `IShellItemImageFactory` (which frames `.url` shortcut icons in a 1 px gray box above 48 px, issue 6472).
+///
+/// Above 48 px (`SHELL_OK_PX`), `.ico` (at index 0) and PE resources are decoded straight from the file's largest/best
+/// frame with straight BGRA alpha; up to 48 px, `PrivateExtractIconsW` is tried first so pixel-hinted small frames are
+/// preserved, falling back to direct decoding if needed. Returns `None` if the file yields no visible pixels.
+pub(crate) fn extract_icon_file(file: &Path, index: i32, need: u32) -> Option<Bgra> {
+    let direct = || match ext_of(file).as_str() {
+        "ico" if index == 0 => ico_file(file),
+        "exe" | "dll" | "scr" | "cpl" | "ocx" | "mui" => program_frame(file, index, need),
+        _ if index == 0 && is_picture_file(file) => ico_file(file),
+        _ => None,
+    };
+    let bgra = if need > SHELL_OK_PX {
+        direct().or_else(|| super::icons::extract_resource(file, index, need))
+    } else {
+        super::icons::extract_resource(file, index, need).or_else(direct)
+    }?;
+    (bgra.width > 0 && bgra.height > 0 && visible(&bgra)).then_some(bgra)
 }
 
 fn ico_file(p: &Path) -> Option<Bgra> {
@@ -342,6 +539,15 @@ fn program_frame(p: &Path, index: i32, need: u32) -> Option<Bgra> {
     })
 }
 
+/// The icon of a program that runs from a `.tmp` file; `None` for any other file and for a `.tmp` that is no program (the shell is
+/// asked then).
+pub(super) fn tmp_program_icon(p: &Path, need: u32) -> Option<Bgra> {
+    if ext_of(p) != "tmp" {
+        return None;
+    }
+    program_frame(p, 0, need)
+}
+
 /// A frame as stored in an `RT_ICON` resource: a PNG (the 256 px frames of recent programs) or a DIB with its mask.
 fn decode_frame(bytes: &[u8], side: u32) -> Option<Bgra> {
     if bytes.starts_with(b"\x89PNG") {
@@ -374,19 +580,26 @@ fn wide_nul(s: &str) -> Vec<u16> {
 /// The folder a package family is installed in (its newest installed version), or `None` for an app that is not packaged or cannot
 /// be asked.
 pub fn package_dir(family: &str) -> Option<PathBuf> {
+    let full = package_full_names(family);
+    package_path(&full[iconpick::newest_package(&full)?])
+}
+
+/// The full names of the installed packages of a family (every installed version); empty for an app that is not packaged or cannot
+/// be asked.
+pub fn package_full_names(family: &str) -> Vec<String> {
     let family = wide_nul(family);
     let (mut count, mut buf_len) = (0u32, 0u32);
     let r = unsafe { GetPackagesByPackageFamily(family.as_ptr(), &mut count, std::ptr::null_mut(), &mut buf_len, std::ptr::null_mut()) };
     if r != ERROR_INSUFFICIENT_BUFFER || count == 0 || buf_len == 0 || count > 64 || buf_len > 1 << 16 {
-        return None;
+        return Vec::new();
     }
     let mut names: Vec<*mut u16> = vec![std::ptr::null_mut(); count as usize];
     let mut buffer = vec![0u16; buf_len as usize];
     let r = unsafe { GetPackagesByPackageFamily(family.as_ptr(), &mut count, names.as_mut_ptr(), &mut buf_len, buffer.as_mut_ptr()) };
     if r != 0 {
-        return None;
+        return Vec::new();
     }
-    let full: Vec<String> = names
+    names
         .iter()
         .take(count as usize)
         .filter(|p| !p.is_null())
@@ -395,8 +608,13 @@ pub fn package_dir(family: &str) -> Option<PathBuf> {
             let s = PCWSTR(p);
             String::from_utf16_lossy(unsafe { s.as_wide() })
         })
-        .collect();
-    let full = &full[iconpick::newest_package(&full)?];
+        .collect()
+}
+
+/// The folder a package (by its full name) is installed in: for a package with an external location (a "sparse" one, the way
+/// OneDrive, Bandizip or PowerToys register their menu commands) the package's own folder under WindowsApps, which holds its
+/// manifest, not the program's folder the registry names. `None` when Windows cannot say.
+pub fn package_path(full: &str) -> Option<PathBuf> {
     let wide = wide_nul(full);
     let mut len = 0u32;
     let r = unsafe { GetPackagePathByFullName(wide.as_ptr(), &mut len, std::ptr::null_mut()) };
@@ -461,6 +679,28 @@ pub fn package_logo(aumid: &str, need: u32) -> Option<PackageLogo> {
     None
 }
 
+/// The transparent ("unplated") form of the logo file `relative` (`Assets/PaintAppList.png`) of package family `family`, `px` x `px`.
+/// The shell's "Open with" menu draws a packaged app on its coloured plate (issue 1198). `None` when the package has no unplated
+/// form of that file, or its files cannot be read.
+pub fn package_unplated_file(family: &str, relative: &str, px: u32) -> Option<Bgra> {
+    let dir = package_dir(family)?;
+    let (folder, stem, ext) = iconpick::split_logo_path(relative)?;
+    let assets = if folder.is_empty() { dir } else { dir.join(folder.replace('/', "\\")) };
+    // (44: the app-list logo's plain size. Only a `scale-` name uses it, and the unplated files are named by `targetsize-`.)
+    let files: Vec<(PathBuf, AssetVariant)> = std::fs::read_dir(&assets)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let v = iconpick::parse_asset(&e.file_name().to_string_lossy(), &stem, &ext, 44)?;
+            v.unplated.then(|| (e.path(), v))
+        })
+        .collect();
+    let variants: Vec<AssetVariant> = files.iter().map(|(_, v)| v.clone()).collect();
+    let (path, _) = &files[iconpick::choose_asset(&variants, px)?];
+    let img = image::load_from_memory_with_format(&std::fs::read(path).ok()?, image::ImageFormat::Png).ok()?;
+    Some(super::resample::square(&rgba_to_bgra(img.to_rgba8()), px))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +712,18 @@ mod tests {
         assert_eq!(rank(&[]), Vec::<usize>::new());
         // an item with only its own icon keeps it
         assert_eq!(rank(&[IconSource::File("a.exe".into())]), vec![0]);
+    }
+
+    #[test]
+    fn an_icon_file_on_another_computer_is_not_opened_at_any_size() {
+        // (there on this disk, and refused by the same rule as a share: no network needed)
+        let far = IconSource::Resource { file: r"\\.\C:\Windows\System32\shell32.dll".into(), index: 3 };
+        let near = IconSource::Resource { file: r"C:\Windows\System32\shell32.dll".into(), index: 3 };
+        for need in [32, 64, 96] {
+            assert!(fetch(&far, need).is_err(), "{need}");
+            assert!(fetch_without_shell(&far, need).is_none(), "{need}");
+        }
+        assert!(fetch(&near, 64).is_ok());
     }
 
     fn group_bytes(entries: &[(u8, u8, u16, u16)]) -> Vec<u8> {
@@ -515,6 +767,111 @@ mod tests {
     fn nothing_to_ask_for_is_an_error() {
         assert!(load_levels(&[IconSource::File("x".into())], &[]).is_err());
         assert!(load_levels(&[], &[44]).is_err());
+    }
+
+    #[test]
+    fn the_same_logo_from_two_sources_is_the_same_picture() {
+        // (measured on Windows 11 10.0.26300: one logo from a program's 32 px frame and from a window's 48 px icon differed on 3 % of
+        // the pixels; a mini program's logo and its runtime's file icon on 95 %)
+        let a = Bgra { width: 32, height: 32, data: vec![200; 32 * 32 * 4] };
+        let b = Bgra { width: 48, height: 48, data: vec![200; 48 * 48 * 4] };
+        assert!(same_picture(&a, &b), "the same plain picture at two sizes");
+        let mut colour = a.clone();
+        colour.data.chunks_exact_mut(4).for_each(|p| p[0] = 10);
+        assert!(!same_picture(&a, &colour), "another colour is another picture");
+        let mut edges = a.clone();
+        edges.data.chunks_exact_mut(4).take(100).for_each(|p| p[1] = 0);
+        assert!(same_picture(&a, &edges), "10 % of the pixels may differ: 3 % did");
+        let mut other = a.clone();
+        other.data.chunks_exact_mut(4).take(400).for_each(|p| p[1] = 0);
+        assert!(!same_picture(&a, &other), "more than 10 % is a different picture");
+    }
+
+    #[test]
+    fn a_window_can_match_the_larger_drawing_of_the_program_icon() {
+        let solid = |side: u32, value: u8| Bgra { width: side, height: side, data: [value, 0, 0, 255].repeat((side * side) as usize) };
+        let window = solid(40, 200);
+        let program = |need| match need {
+            32 => Some(solid(32, 10)),
+            40 => Some(solid(48, 200)),
+            _ => panic!("unexpected frame request: {need}"),
+        };
+        assert!(!differs_from_program(&window, program));
+        assert!(differs_from_program(&solid(40, 100), program), "a different logo still leads");
+        assert!(!differs_from_program(&window, |need| {
+            assert_eq!(need, 32, "a match needs only one read");
+            Some(solid(32, 200))
+        }));
+    }
+
+    #[test]
+    fn only_another_apps_logo_on_a_window_leads_not_a_badged_variant() {
+        let n = (COMPARE_PX * COMPARE_PX) as usize;
+        let plain = Bgra { width: COMPARE_PX, height: COMPARE_PX, data: [40u8, 80, 160, 255].repeat(n) };
+        let with = |share: usize| {
+            let mut b = plain.clone();
+            for px in b.data.chunks_exact_mut(4).take(n * share / 100) {
+                px.copy_from_slice(&[240, 240, 20, 255]);
+            }
+            b
+        };
+        assert!(!replaced_logo(&plain, &with(36)), "a browser's profile badge (36 % measured on Chrome) keeps the program's sharp frames");
+        assert!(replaced_logo(&plain, &with(95)), "a mini program's logo in its runtime's window (95 %) leads");
+        assert!(!replaced_logo(&plain, &plain));
+    }
+
+    #[test]
+    fn only_a_program_s_own_file_is_compared_with_a_window_s_icon() {
+        assert!(is_program(Path::new(r"C:\x\a.exe")) && is_program(Path::new(r"C:\x\a.dll")));
+        assert!(!is_program(Path::new(r"C:\x\a.ico")) && !is_program(Path::new(r"C:\x\a.png")));
+        // a pin's chosen picture (a shortcut's icon location) is a Resource, and a package's logo a Packaged: neither is compared
+        let picture = [IconSource::Resource { file: r"C:\x\a.ico".into(), index: 0 }, IconSource::Window(1)];
+        assert_eq!(order(&picture), vec![0, 1]);
+        let package = [IconSource::Packaged("p_x!a".into()), IconSource::Window(1)];
+        assert_eq!(order(&package), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_group_of_several_windows_keeps_the_app_s_icon() {
+        // (QQ: the main window, the mini-program center and each mini program set different icons; the group stands for QQ, so the
+        // program's icon is drawn whatever is in front)
+        let srcs = [IconSource::File(r"C:\Windows\explorer.exe".into()), IconSource::Window(1), IconSource::Window(2)];
+        assert_eq!(order(&srcs), vec![0, 1, 2], "the program first: no window of a group lends its icon to the whole");
+    }
+
+    #[test]
+    fn a_window_that_sets_its_own_icon_leads_the_chain() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, ICON_BIG, IDI_APPLICATION, LoadIconW, SendMessageW, ShowWindow, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_SETICON,
+            WS_OVERLAPPEDWINDOW,
+        };
+        let class = crate::wide::wide("STATIC");
+        let title = crate::wide::wide("rf icon test");
+        unsafe {
+            let h = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::PCWSTR(class.as_ptr()),
+                windows::core::PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                -4000,
+                -4000,
+                200,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let own = LoadIconW(None, IDI_APPLICATION).unwrap();
+            SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(own.0 as isize)));
+            // explorer's icon is not the generic application one: the window's own picture is asked for first
+            let srcs = [IconSource::File(r"C:\Windows\explorer.exe".into()), IconSource::Window(h.0 as isize)];
+            assert_eq!(order(&srcs), vec![1, 0]);
+            let _ = DestroyWindow(h);
+        }
     }
 
     // The tests below only read: the files of every Windows.
@@ -572,6 +929,40 @@ mod tests {
         assert_eq!((got.levels[0].width, got.levels[0].height), (44, 44));
     }
 
+    #[test]
+    fn a_program_that_runs_from_a_tmp_file_shows_its_own_icon() {
+        // (issue 5207: the shell gives every `.tmp` the same blank document, a program or not)
+        let dir = std::env::temp_dir().join(format!("rustyfiles-tmp-program-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (setup, plain) = (dir.join("setup.tmp"), dir.join("plain.tmp"));
+        std::fs::copy(r"C:\Windows\explorer.exe", &setup).unwrap();
+        std::fs::write(&plain, b"not a program").unwrap();
+        let program = IconSource::File(r"C:\Windows\explorer.exe".into());
+        let (setup, plain) = (IconSource::File(setup), IconSource::File(plain));
+        // the Dock at rest and grown, on both sides of SHELL_OK_PX
+        let dock = [44, 69].map(|px| [&program, &setup, &plain].map(|s| load_one(std::slice::from_ref(s), px)));
+        // the cards of Alt+Tab
+        let card = [&program, &setup, &plain].map(|s| super::super::icons::icon_bgra_chain(std::slice::from_ref(s), 32));
+        let _ = std::fs::remove_dir_all(&dir);
+        for [program, setup, plain] in dock.into_iter().chain([card]) {
+            let (program, setup) = (program.unwrap(), setup.unwrap());
+            let plain = plain.expect("a file that is no program keeps the shell's answer");
+            assert!(same_picture(&setup, &program), "the program's icon at {} px", setup.width);
+            assert!(!same_picture(&setup, &plain), "not the blank document at {} px", setup.width);
+        }
+    }
+
+    #[test]
+    fn office_uses_the_module_window_unless_its_picture_is_blank() {
+        let chain = [IconSource::File("SOFFICE.BIN".into()), IconSource::Window(42)];
+        assert_eq!(order(&chain), vec![1, 0]);
+        let loaded = load_levels_with(&chain, &[32], |src, _| match src {
+            IconSource::Window(_) => Ok((Bgra { width: 1, height: 1, data: vec![0; 4] }, Used::WindowIcon)),
+            _ => Ok((bitmap(32), Used::ProgramFrame)),
+        }).unwrap();
+        assert_eq!(loaded.source, 0);
+    }
+
     /// A bitmap of `side` px, to stand for what a source gives.
     fn bitmap(side: u32) -> Bgra {
         Bgra { width: side, height: side, data: vec![255; (side * side * 4) as usize] }
@@ -622,5 +1013,17 @@ mod tests {
         assert!(package_dir("No.Such.Package_0000000000000").is_none());
         assert!(package_logo("No.Such.Package_0000000000000!App", 69).is_none());
         assert!(package_assets("not a package id").is_none());
+    }
+
+    #[test]
+    fn direct_exe_candidate_accepts_local_and_known_folder_exes_only() {
+        let abs = r"C:\Users\me\AppData\Local\Programs\DevCentr\DevHome.exe";
+        assert_eq!(parse_direct_exe_candidate(abs), Some(DirectExeCandidate::Absolute(PathBuf::from(abs))));
+        let kf = r"{6D809377-6AF0-444B-8957-A3773F02200E}\WizTree\WizTree64.exe";
+        assert_eq!(parse_direct_exe_candidate(kf), Some(DirectExeCandidate::KnownFolder(kf)));
+        assert_eq!(parse_direct_exe_candidate(r"\\server\share\App\App.exe"), None);
+        assert_eq!(parse_direct_exe_candidate("Microsoft.MicrosoftOfficeHub_8wekyb3d8bbwe!Microsoft.MicrosoftOfficeHub"), None);
+        assert_eq!(parse_direct_exe_candidate(r"C:\Apps\readme.txt"), None);
+        assert_eq!(parse_direct_exe_candidate(""), None);
     }
 }

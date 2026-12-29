@@ -92,6 +92,19 @@ pub fn slider_to_volume(fraction: f32, steps: u32) -> f32 {
     (f * parts as f32).round() / parts as f32
 }
 
+/// Where a turn of the wheel from `now` to `wanted` ends: the nearest position the endpoint has, and at least the next one that way.
+/// WHY (Discord, 2026-12-29, the wheel raised the volume and could not lower it): on a device with few positions 2 % is less than one of
+/// them, and rounding put the level back where it was, so the wheel stuck there in that direction.
+pub fn step_towards(now: f32, wanted: f32, steps: u32) -> f32 {
+    let to = slider_to_volume(wanted, steps);
+    let from = slider_to_volume(now, steps);
+    if to != from || wanted == now {
+        return to;
+    }
+    let parts = if steps >= 2 { (steps - 1).min(100) } else { 100 };
+    slider_to_volume(from + (wanted - now).signum() / parts as f32, steps)
+}
+
 fn clamp01(v: f32) -> f32 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
@@ -99,6 +112,13 @@ fn clamp01(v: f32) -> f32 {
 /// The volume as the whole percent Windows shows.
 pub fn percent(volume: f32) -> u8 {
     (clamp01(volume) * 100.0).round() as u8
+}
+
+/// What a new output volume does to the mute. WHY at all: the lowest position of some sound cards is not silent, so at 0 % a program was
+/// still heard (reported on Discord, 2026-12-26). `ours`: the mute is there because of an earlier 0 %, and goes with the first volume
+/// above it, also when the slider moved on before the picture with the mute had come back.
+fn mute_with(volume: f32, ours: bool) -> Option<bool> {
+    if percent(volume) == 0 { Some(true) } else { ours.then_some(false) }
 }
 
 /// Which symbol the right island and the panel's slider show.
@@ -145,6 +165,8 @@ enum Msg {
     Level { volume: f32, muted: bool },
     /// A write is waiting in a slot.
     Write,
+    /// Play the Windows volume-slider preview sound once any pending volume/mute write has been applied.
+    Feedback,
     /// The user chose this device (its id) as the default output.
     Default(String),
 }
@@ -225,6 +247,17 @@ pub fn set_muted(muted: bool) {
     if e.mute.push(muted) {
         let _ = e.tx.send(Msg::Write);
     }
+}
+
+/// Plays Windows' Default Beep at the current output volume, as Windows' own volume slider does. Runs on the audio thread after
+/// any pending volume or mute write so the sound is heard at the new level, and stays silent when there is no output device, it is
+/// muted, or it is at 0 %.
+pub fn play_volume_feedback() {
+    let _ = engine().tx.send(Msg::Feedback);
+}
+
+fn should_play_feedback(flow: Flow, snap: &AudioSnapshot) -> bool {
+    flow == Flow::Output && snap.available && !snap.muted && percent(snap.volume) > 0
 }
 
 /// The user chose an output device in the panel's list: asks Windows to make it the default output. Returns at once; the picture
@@ -332,7 +365,8 @@ impl Drop for Endpoint {
     }
 }
 
-unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
+/// A device's id (also the mixer's, `appvolume`, which lists every output device with its own level).
+pub(crate) unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
     unsafe {
         let p = dev.GetId().ok()?;
         let s = p.to_string().ok();
@@ -341,7 +375,7 @@ unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
     }
 }
 
-unsafe fn friendly_name(dev: &IMMDevice) -> Option<String> {
+pub(crate) unsafe fn friendly_name(dev: &IMMDevice) -> Option<String> {
     unsafe {
         let store = dev.OpenPropertyStore(STGM_READ).ok()?;
         let v = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
@@ -389,8 +423,11 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
     }
     let mut ep = Endpoint::attach(flow, &en, &tx);
     let mut snap = build(flow, &en, ep.as_ref());
+    // the mute is there because the volume went to 0 (`mute_with`)
+    let mut muted_at_zero = false;
     hub.publish(snap.clone());
     while let Ok(msg) = rx.recv() {
+        let mut feedback = false;
         match msg {
             Msg::Devices => {
                 // wait for the burst to end, keeping the last level that was reported meanwhile
@@ -409,6 +446,7 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
                 }
             }
             Msg::Write => {}
+            Msg::Feedback => feedback = true,
             Msg::Default(id) => {
                 if can_switch_to(&snap, &id) {
                     match make_default(&id) {
@@ -430,10 +468,20 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
                     if let Err(e) = ep.volume.SetMasterVolumeLevelScalar(v, &OWN_CONTEXT) {
                         log::debug!("audio: cannot set the volume: {e}");
                     }
+                    if flow == Flow::Output
+                        && let Some(m) = mute_with(v, muted_at_zero)
+                    {
+                        if let Err(e) = ep.volume.SetMute(m, &OWN_CONTEXT) {
+                            log::debug!("audio: cannot set the mute at 0 %: {e}");
+                        }
+                        muted_at_zero = m;
+                    }
                 }
                 changed = true;
             }
             if let Some(m) = mute_q.take() {
+                // (the user's own word on the mute)
+                muted_at_zero = false;
                 unsafe {
                     if let Err(e) = ep.volume.SetMute(m, &OWN_CONTEXT) {
                         log::debug!("audio: cannot set the mute: {e}");
@@ -449,6 +497,9 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
                     snap.muted = muted;
                     hub.publish(snap.clone());
                 }
+            }
+            if feedback && should_play_feedback(flow, &snap) {
+                crate::sound::default_beep();
             }
         } else {
             volume_q.take();
@@ -563,6 +614,14 @@ mod tests {
     }
 
     #[test]
+    fn zero_percent_is_silent_and_the_first_volume_above_it_is_heard_again() {
+        assert_eq!(mute_with(0.0, false), Some(true));
+        assert_eq!(mute_with(0.004, false), Some(true), "shown as 0 %");
+        assert_eq!(mute_with(0.02, true), Some(false));
+        assert_eq!(mute_with(0.5, false), None, "a mute the user asked for is not ours to take away");
+    }
+
+    #[test]
     fn the_default_output_is_switched_only_to_another_device_of_the_list() {
         let dev = |id: &str, default: bool| Device { id: id.into(), name: id.to_uppercase(), default };
         let s = AudioSnapshot { available: true, devices: vec![dev("speakers", true), dev("headset", false), dev("monitor", false)], ..Default::default() };
@@ -623,6 +682,12 @@ mod tests {
     fn a_pointer_position_is_cut_to_the_range_and_rounded_to_a_position_the_endpoint_has() {
         // no step info: whole percent
         assert_eq!(slider_to_volume(0.333, 0), 0.33);
+        // 33 positions: 17/32 down by the wheel's 2 % came back to 17/32
+        assert_eq!(slider_to_volume(0.52, 33), 17.0 / 32.0);
+        assert_eq!(step_towards(17.0 / 32.0, 0.52, 33), 16.0 / 32.0);
+        assert_eq!(step_towards(0.40, 0.42, 0), 0.42);
+        assert_eq!(step_towards(0.0, 0.0, 33), 0.0);
+        assert_eq!(step_towards(1.0, 1.0, 33), 1.0);
         assert_eq!(slider_to_volume(7.0, 0), 1.0);
         assert_eq!(slider_to_volume(-1.0, 0), 0.0);
         assert_eq!(slider_to_volume(f32::NAN, 0), 0.0);
@@ -663,5 +728,15 @@ mod tests {
     fn our_own_writes_are_told_from_the_system_s() {
         // the context is a fixed non-null GUID: a write by another program carries none or its own
         assert_ne!(OWN_CONTEXT, GUID::zeroed());
+    }
+
+    #[test]
+    fn volume_feedback_plays_only_for_an_audible_output() {
+        assert!(should_play_feedback(Flow::Output, &snap(true, 0.4, false)));
+        assert!(!should_play_feedback(Flow::Output, &snap(true, 0.0, false)));
+        assert!(!should_play_feedback(Flow::Output, &snap(true, 0.004, false)), "rounds to 0 %");
+        assert!(!should_play_feedback(Flow::Output, &snap(true, 0.5, true)), "muted stays silent");
+        assert!(!should_play_feedback(Flow::Output, &snap(false, 0.5, false)), "no device");
+        assert!(!should_play_feedback(Flow::Input, &snap(true, 0.5, false)), "microphone never beeps");
     }
 }

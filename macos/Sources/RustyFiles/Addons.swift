@@ -65,6 +65,28 @@ enum Addons {
 
     static func program(_ id: String) -> URL? { installed(id)?.program }
 
+    /// An add-on that is a Mac app (inalterm: its program in inalterm.app/Contents/MacOS): the app, so it
+    /// opens as an app (its Dock icon, its menu) and not as a bare program.
+    static func app(_ id: String) -> URL? {
+        guard let p = program(id) else { return nil }
+        let bundle = p.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        return bundle.pathExtension == "app" ? bundle : nil
+    }
+
+    /// Opens an add-on that is an app. With arguments (inalterm's `--cwd <folder>`) it starts a new
+    /// instance, since a running one would not see them; false when the add-on is not installed.
+    @MainActor @discardableResult
+    static func open(_ id: String, arguments: [String] = []) -> Bool {
+        guard let app = app(id) else { return false }
+        let config = NSWorkspace.OpenConfiguration()
+        config.arguments = arguments
+        config.createsNewApplicationInstance = !arguments.isEmpty
+        NSWorkspace.shared.openApplication(at: app, configuration: config) { _, e in
+            if let e { NSLog("add-on \(id) did not open: \(e.localizedDescription)") }
+        }
+        return true
+    }
+
     /// Whether `a` is a newer version than `b` ("0.2.0" > "0.1.9"; a leading "v" is ignored).
     static func newer(_ a: String, than b: String) -> Bool {
         func parts(_ s: String) -> [Int] { s.trimmingCharacters(in: CharacterSet(charactersIn: "v")).split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 } }
@@ -105,13 +127,17 @@ enum Addons {
         var program: String?
         while let u = walker?.nextObject() as? URL {
             if u.lastPathComponent == info.id, fm.isExecutableFile(atPath: u.path) {
-                program = String(u.path.dropFirst(target.path.count + 1))
+                // by path components of the resolved paths: the walker may give /private/var/… for /var/…
+                let base = target.resolvingSymlinksInPath().pathComponents
+                program = u.resolvingSymlinksInPath().pathComponents.dropFirst(base.count).joined(separator: "/")
                 break
             }
         }
         guard let program else { throw FileOps.Failure(message: String(localized: "\(info.name)'s program is missing from its download.")) }
         let record = try JSONEncoder().encode(Installed(version: info.version, program: program))
         try record.write(to: dir.appendingPathComponent("installed.json"), options: .atomic)
+        // HyperDownload: its host settings and the browsers' manifests point at the new program
+        if info.id == HyperDownload.id { HyperDownload.registerBrowserHost() }
         // older versions go once the new one is in use
         for old in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where old != info.version && old != "installed.json" {
             try? fm.removeItem(at: dir.appendingPathComponent(old))
@@ -119,6 +145,7 @@ enum Addons {
     }
 
     static func remove(_ id: String) {
+        if id == HyperDownload.id { HyperDownload.unregisterBrowserHost() }
         try? FileManager.default.removeItem(at: root.appendingPathComponent(id, isDirectory: true))
     }
 

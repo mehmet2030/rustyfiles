@@ -150,12 +150,28 @@ pub fn deliver_click(key: IconKey, click: TrayClick) -> bool {
     if fake::on() { fake::click(key, click) } else { super::tray_feed::deliver_click(key, click) }
 }
 
+/// Whether the real tray host is running and holding live icons.
+pub fn has_host() -> bool {
+    !fake::on() && super::tray_feed::has_host()
+}
+
+/// Delivers a tray icon click to a running program by its executable path/name (supporting both GUID and HWND icons).
+pub fn click_program(path: &std::path::Path, kind: ClickKind, at: (i32, i32)) -> bool {
+    if fake::on() { false } else { super::tray_feed::click_program(path, kind, at) }
+}
+
 /// Tells the tray host where the icons are on the screen now.
 pub fn report_icon_rects(rects: &[(IconKey, Rect)]) {
     if fake::on() {
         fake::rects(rects.len());
     } else {
         super::tray_feed::report_icon_rects(rects);
+    }
+}
+
+pub fn report_fallback_rect(rect: Option<Rect>) {
+    if !fake::on() {
+        super::tray_feed::report_fallback_rect(rect);
     }
 }
 
@@ -291,6 +307,10 @@ mod fake {
     }
 
     pub fn click(key: IconKey, click: TrayClick) -> bool {
+        // (a hover is not a click: it is neither counted nor logged)
+        if matches!(click.kind, ClickKind::HoverIn | ClickKind::HoverMove | ClickKind::HoverOut) {
+            return icons().iter().any(|f| f.key == key && f.id == click.id);
+        }
         let (known, changed, callbacks, n) = with(|s| {
             let known = icons().iter().any(|f| f.key == key && f.id == click.id);
             let changed = s.model.click(key, click.clone());

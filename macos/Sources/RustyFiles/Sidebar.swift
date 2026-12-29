@@ -6,7 +6,7 @@ import AppKit
 /// background of its own: the window's glass shows.
 @MainActor
 final class SidebarView: FlippedView {
-    enum Kind { case home, place, pinned, cloud, drive, tag, tree, trash, settings, header }
+    enum Kind { case home, place, pinned, cloud, drive, connect, tag, tree, downloads, trash, settings, header }
 
     struct Item {
         let kind: Kind
@@ -18,8 +18,9 @@ final class SidebarView: FlippedView {
         /// The folder tree: how deep, and whether it has folders inside (a chevron).
         var depth = 0
         var expandable = false
-        /// The "Pinned" header: folders dropped on it get pinned (workspace.rs `pin_dropped`).
-        var pinHeader = false
+        /// Only headings have a section. Pinned also takes drops while folded (issue 1050).
+        var section: AppSettings.SidebarSection? = nil
+        var pinHeader: Bool { section == .pinned }
         var expanded = false
         /// A drive: how full it is (0…1) and "used / total", for its bar.
         var used: Double? = nil
@@ -114,6 +115,7 @@ final class SidebarView: FlippedView {
     var onOpenInNewTab: ((URL) -> Void)?
     var onOpenInNewWindow: ((URL) -> Void)?
     var onDiskUsage: ((URL) -> Void)?
+    var onTrash: (([URL]) -> Void)?
 
     /// The menu of a folder in the sidebar, which the address bar's segments show too (issue
     /// 331): open here / in a new tab / in a new window, pin, copy the path, Terminal,
@@ -131,6 +133,7 @@ final class SidebarView: FlippedView {
             }
         }
         b.add(String(localized: "Copy path"), "clipboard-copy") { MenuActions.copyPaths([url]) }
+        MenuActions.googleDriveLink(url, b)
         b.add(String(localized: "Open in Terminal"), "square-terminal") { MenuActions.openInTerminal(url) }
         b.add(String(localized: "Properties"), "wrench", key: "i") { PropertiesWindow.show([url]) }
         b.add(String(localized: "Disk usage"), "chart-pie") { [weak self] in self?.onDiskUsage?(url) }
@@ -138,7 +141,17 @@ final class SidebarView: FlippedView {
     }
     var selectedURL: URL? {
         didSet {
-            if let u = selectedURL, u != oldValue { follow(u) }
+            if let u = selectedURL, u != oldValue {
+                follow(u)
+                if u.isFileURL, list.pinnedTreeIndex != nil {
+                    needsLayout = true
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.selectedURL == u else { return }
+                        self.layoutSubtreeIfNeeded()
+                        if let rect = self.list.selectedRect { self.list.scrollToVisible(rect.insetBy(dx: 0, dy: -4)) }
+                    }
+                }
+            }
             list.needsDisplay = true
             bottom.needsDisplay = true
             placeLens(animated: true)
@@ -153,6 +166,7 @@ final class SidebarView: FlippedView {
     private let list = SidebarListView()
     private let divider = Divider()
     private let bottom = SidebarListView()
+    private var cloudWatcher: DirectoryWatcher?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -177,10 +191,23 @@ final class SidebarView: FlippedView {
         NotificationCenter.default.addObserver(self, selector: #selector(refreshEjectIndicators), name: Self.ejectStateChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged), name: .rfPinsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: NSApplication.didBecomeActiveNotification, object: nil)
+        watchCloudStorage()
+    }
+
+    /// Watches ~/Library/CloudStorage so adding or removing a cloud provider updates the sidebar without restarting.
+    private func watchCloudStorage() {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/CloudStorage")
+        cloudWatcher = DirectoryWatcher(url: dir) { [weak self] in self?.reload() }
+    }
+
+    @objc private func appDidBecomeActive() {
+        if cloudWatcher == nil { watchCloudStorage() }
+        reload()
     }
 
     @objc private func settingsChanged(_ note: Notification) {
-        if ["sidebarHidden", "sidebarTree", "tagList", "hiddenPlaces", "sidebarDriveSpace", "compactSidebar", "sidebarTextPercent"].contains(AppSettings.changedKey(note)) { reload() }
+        if ["addons", "sidebarSectionOrder", "sidebarHidden", "sidebarFolded", "sidebarTree", "tagList", "hiddenPlaces", "sidebarDriveSpace", "compactSidebar", "sidebarTextPercent"].contains(AppSettings.changedKey(note)) { reload() }
     }
 
     @available(*, unavailable)
@@ -194,6 +221,7 @@ final class SidebarView: FlippedView {
         let known: [(FileManager.SearchPathDirectory, String)] = [
             (.desktopDirectory, "place-desktop"), (.downloadsDirectory, "place-downloads"), (.documentDirectory, "place-documents"),
             (.picturesDirectory, "place-pictures"), (.musicDirectory, "place-music"), (.moviesDirectory, "place-movies"),
+            (.developerDirectory, "place-developer"),
         ]
         let path = url.standardizedFileURL.path
         for (dir, icon) in known where fm.urls(for: dir, in: .userDomainMask).first?.standardizedFileURL.path == path { return icon }
@@ -202,65 +230,80 @@ final class SidebarView: FlippedView {
 
     func reload() {
         let fm = FileManager.default
-        var items: [Item] = [Item(kind: .home, title: String(localized: "Home"), icon: "house", url: BrowserTab.homeURL)]
-        // under Home, the two folders a Mac user goes to that Finder's sidebar hides or buries
-        if AppSettings.showsSection(.libraries) {
-            if !AppSettings.hidesPlace(URL(fileURLWithPath: "/Applications")) {
-                items.append(Item(kind: .place, title: fm.displayName(atPath: "/Applications"), icon: "app-window-mac", url: URL(fileURLWithPath: "/Applications")))
-            }
-            if let lib = fm.urls(for: .libraryDirectory, in: .userDomainMask).first, !AppSettings.hidesPlace(lib) {
-                items.append(Item(kind: .place, title: String(localized: "Library"), icon: "library", url: lib))
-            }
+        var items: [Item] = [
+            Item(kind: .home, title: String(localized: "Home"), icon: "house", url: BrowserTab.homeURL),
+            Item(kind: .place, title: String(localized: "Recents"), icon: "clock", url: BrowserTab.recentsURL),
+        ]
+
+        func addSection(_ section: AppSettings.SidebarSection, _ title: String, rows: () -> [Item]) {
+            let expanded = !AppSettings.isSidebarSectionFolded(section)
+            items.append(Item(kind: .header, title: title, icon: "", url: nil, section: section, expanded: expanded))
+            if expanded { items += rows() }
         }
-        if AppSettings.showsSection(.pinned) {
-            items.append(Item(kind: .header, title: String(localized: "Pinned"), icon: "", url: nil, pinHeader: true))
-            for url in Pins.load() {
-                items.append(Item(kind: .pinned, title: fm.displayName(atPath: url.path), icon: Self.placeIcon(url), url: url))
-            }
-        }
-        // iCloud Drive and the File Provider folders (Dropbox, Google Drive, OneDrive, Box…)
-        if AppSettings.showsSection(.cloud) {
-            let clouds = Self.cloudPlaces()
-            if !clouds.isEmpty {
-                items.append(Item(kind: .header, title: String(localized: "Cloud"), icon: "", url: nil))
-                items += clouds.map { Item(kind: .cloud, title: $0.title, icon: "cloud", url: $0.url) }
-            }
-        }
-        let keys: [URLResourceKey] = [.volumeLocalizedNameKey, .volumeIsLocalKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey]
-        // no .skipHiddenVolumes: macOS hides browsable volumes from that list, e.g. virtiofs
-        // shared folders (issue 1023) - filter on volumeIsBrowsable ourselves instead
-        let volumes = (fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: []) ?? [])
-            .filter { (try? $0.resourceValues(forKeys: [.volumeIsBrowsableKey]))?.volumeIsBrowsable ?? false }
-        if !volumes.isEmpty, AppSettings.showsSection(.drives) {
-            items.append(Item(kind: .header, title: String(localized: "Drives"), icon: "", url: nil))
-            for v in volumes where !AppSettings.hidesPlace(v) {
-                let values = try? v.resourceValues(forKeys: Set(keys))
-                let icon = values?.volumeIsLocal == false ? "server" : "hard-drive"
-                var item = Item(kind: .drive, title: values?.volumeLocalizedName ?? v.lastPathComponent, icon: icon, url: v)
-                // a usage bar under the name (red above 90 %); a server that does not answer gets none
-                if values?.volumeIsLocal != false, let total = values?.volumeTotalCapacity, total > 0, let free = values?.volumeAvailableCapacity {
-                    let used = max(total - free, 0)
-                    item.used = Double(used) / Double(total)
-                    item.space = "\(formatSize(bytes: UInt64(used))) / \(formatSize(bytes: UInt64(total)))"
+
+        for section in AppSettings.sidebarSectionOrder where AppSettings.showsSection(section) {
+            switch section {
+            case .libraries:
+                if !AppSettings.hidesPlace(URL(fileURLWithPath: "/Applications")) {
+                    items.append(Item(kind: .place, title: fm.displayName(atPath: "/Applications"), icon: "app-window-mac", url: URL(fileURLWithPath: "/Applications")))
                 }
-                item.ejectable = Self.isEjectable(v)
-                items.append(item)
-            }
-        }
-        // the folder tree (Settings › Appearance › Sidebar sections)
-        if AppSettings.showsSection(.tree) {
-            items.append(Item(kind: .header, title: String(localized: "Folders"), icon: "", url: nil))
-            items += treeItems(fm.homeDirectoryForCurrentUser, depth: 0, icon: "house")
-            items += treeItems(URL(fileURLWithPath: "/"), depth: 0, title: (try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeLocalizedNameKey]).volumeLocalizedName) ?? "/", icon: "hard-drive")
-        }
-        // Tags (Settings › Appearance › Sidebar sections): a click lists what has the tag
-        if AppSettings.showsSection(.tags), !TagStore.all.isEmpty {
-            items.append(Item(kind: .header, title: String(localized: "Tags"), icon: "", url: nil))
-            for t in TagStore.all {
-                items.append(Item(kind: .tag, title: t.name, icon: "tag", url: TagStore.url(t.name), color: TagStore.color(t.color)))
+                if let lib = fm.urls(for: .libraryDirectory, in: .userDomainMask).first, !AppSettings.hidesPlace(lib) {
+                    items.append(Item(kind: .place, title: String(localized: "Library"), icon: "library", url: lib))
+                }
+            case .pinned:
+                addSection(.pinned, String(localized: "Pinned")) {
+                    Pins.load().map { Item(kind: .pinned, title: fm.displayName(atPath: $0.path), icon: Self.placeIcon($0), url: $0) }
+                }
+            case .cloud:
+                let clouds = Self.cloudPlaces()
+                if !clouds.isEmpty {
+                    addSection(.cloud, String(localized: "Cloud")) {
+                        clouds.map { Item(kind: .cloud, title: $0.title, icon: "cloud", url: $0.url) }
+                    }
+                }
+            case .drives:
+                let keys: [URLResourceKey] = [.volumeLocalizedNameKey, .volumeIsLocalKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey]
+                // no .skipHiddenVolumes: macOS hides browsable volumes from that list, e.g. virtiofs
+                // shared folders (issue 1023) - filter on volumeIsBrowsable ourselves instead
+                let volumes = (fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: []) ?? [])
+                    .filter { (try? $0.resourceValues(forKeys: [.volumeIsBrowsableKey]))?.volumeIsBrowsable ?? false }
+                if !volumes.isEmpty {
+                    addSection(.drives, String(localized: "Drives")) {
+                        // without it a Mac that is not on a share has no way to reach one from here
+                        volumes.filter { !AppSettings.hidesPlace($0) }.map { v in
+                            let values = try? v.resourceValues(forKeys: Set(keys))
+                            let icon = values?.volumeIsLocal == false ? "server" : "hard-drive"
+                            var item = Item(kind: .drive, title: values?.volumeLocalizedName ?? v.lastPathComponent, icon: icon, url: v)
+                            // a usage bar under the name (red above 90 %); a server that does not answer gets none
+                            if values?.volumeIsLocal != false, let total = values?.volumeTotalCapacity, total > 0, let free = values?.volumeAvailableCapacity {
+                                let used = max(total - free, 0)
+                                item.used = Double(used) / Double(total)
+                                item.space = "\(formatSize(bytes: UInt64(used))) / \(formatSize(bytes: UInt64(total)))"
+                            }
+                            item.ejectable = Self.isEjectable(v)
+                            return item
+                        } + [Item(kind: .connect, title: String(localized: "Connect to Server…"), icon: "server", url: nil)]
+                    }
+                }
+            case .tree:
+                addSection(.tree, String(localized: "Folders")) {
+                    treeItems(fm.homeDirectoryForCurrentUser, depth: 0, icon: "house")
+                        + treeItems(URL(fileURLWithPath: "/"), depth: 0, title: (try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeLocalizedNameKey]).volumeLocalizedName) ?? "/", icon: "hard-drive")
+                }
+            case .tags:
+                let tags = TagStore.all
+                if !tags.isEmpty {
+                    addSection(.tags, String(localized: "Tags")) {
+                        tags.map { Item(kind: .tag, title: $0.name, icon: "tag", url: TagStore.url($0.name), color: TagStore.color($0.color)) }
+                    }
+                }
             }
         }
         defer { needsLayout = true }
+        // HyperDownload's page, once the add-on is installed (above Trash, as on Windows)
+        if HyperDownload.isInstalled {
+            items.append(Item(kind: .downloads, title: "HyperDownload", icon: "download", url: BrowserTab.downloadsURL))
+        }
         items.append(Item(kind: .trash, title: String(localized: "Trash"), icon: "trash", url: fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")))
         list.items = items
         needsLayout = true
@@ -268,13 +311,19 @@ final class SidebarView: FlippedView {
 
     /// The cloud folders this Mac syncs: iCloud Drive, then each File Provider root under
     /// ~/Library/CloudStorage by its provider's name (the account added when one has several).
-    static func cloudPlaces() -> [(title: String, url: URL)] {
+    static func cloudPlaces(in library: URL? = nil) -> [(title: String, url: URL)] {
         let fm = FileManager.default
-        let lib = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library")
+        let lib = library ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library")
         var out: [(String, URL)] = []
         let icloud = lib.appendingPathComponent("Mobile Documents/com~apple~CloudDocs")
         if fm.fileExists(atPath: icloud.path) { out.append(("iCloud Drive", icloud)) }
-        let roots = ((try? fm.contentsOfDirectory(at: lib.appendingPathComponent("CloudStorage"), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
+        // Only real folders are File Provider roots; stray files or packages in CloudStorage are not.
+        let roots = ((try? fm.contentsOfDirectory(at: lib.appendingPathComponent("CloudStorage"), includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? [])
+            .filter {
+                let v = try? $0.resourceValues(forKeys: Set(keys))
+                return v?.isDirectory == true && v?.isPackage != true
+            }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         let names: [String: String] = ["GoogleDrive": "Google Drive", "OneDrive": "OneDrive", "Dropbox": "Dropbox", "Box": "Box", "pCloudDrive": "pCloud Drive"]
         let providers = roots.map { $0.lastPathComponent.split(separator: "-", maxSplits: 1).map(String.init) }
@@ -306,7 +355,18 @@ final class SidebarView: FlippedView {
     func clicked(_ item: Item) { onSelect?(item) }
 
     /// File URLs compared in their standard form; other places (Settings) as they are.
-    static func norm(_ u: URL) -> URL { u.isFileURL ? u.standardizedFileURL : u }
+    /// Standardizing stats the path on disk, so each call on a network share is a
+    /// network round trip — and layout/draw ask every pass (issue 3390: the window
+    /// sat in layout waiting on stat()). A path's standard form does not change
+    /// while the app runs, so remember it.
+    private static var normCache: [String: URL] = [:]
+    static func norm(_ u: URL) -> URL {
+        guard u.isFileURL else { return u }
+        if let cached = normCache[u.path] { return cached }
+        let standardized = u.standardizedFileURL
+        normCache[u.path] = standardized
+        return standardized
+    }
 }
 
 /// One column of sidebar items (`px_2`, `py_1`, `gap_0p5`).
@@ -315,6 +375,10 @@ final class SidebarListView: HoverView {
     weak var owner: SidebarView?
     /// The item a drag is over (drawn as a drop target).
     private var dropIndex: Int? { didSet { if dropIndex != oldValue { needsDisplay = true } } }
+    /// Dragged folders are between two pinned ones: they are pinned before this one (the count: after the last).
+    private var pinGap: Int? { didSet { if pinGap != oldValue { needsDisplay = true } } }
+    /// Whether the drag has a folder in it, looked up once a drag (it is asked at every move of the pointer).
+    private var dragFolders: (drag: Int, any: Bool)?
     var items: [SidebarView.Item] = [] { didSet { refreshEjectIndicators() } }
     private final class EjectIndicator: NSProgressIndicator {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -403,10 +467,20 @@ final class SidebarListView: HoverView {
         }
         let urls = FileListController.droppedURLs(info)
         fileDrag = !urls.isEmpty
+        pinGap = nil
         // on the "Pinned" header, folders get pinned (files are ignored, as in Explorer)
-        if let h = rects().firstIndex(where: { $0.contains(pt) }), items[h].pinHeader {
+        if let h = rowIndex(at: pt), items[h].pinHeader {
             dropIndex = Self.folders(urls).isEmpty ? nil : h
             return dropIndex == nil ? [] : .link
+        }
+        // between two pinned folders, folders are pinned there; on one, everything goes into it
+        if !urls.isEmpty, !ArchiveDrag.carries(info), let gap = pinGap(at: pt) {
+            let drag = info.draggingSequenceNumber
+            if dragFolders?.drag != drag { dragFolders = (drag, !Self.folders(urls).isEmpty) }
+            if dragFolders?.any == true {
+                (pinGap, dropIndex) = (gap, nil)
+                return info.draggingSourceOperationMask.contains(.link) ? .link : info.draggingSourceOperationMask.contains(.copy) ? .copy : .generic
+            }
         }
         dropIndex = index(at: pt).flatMap { dropURL($0) != nil ? $0 : nil }
         // out of an archive: into folders and drives only
@@ -420,17 +494,29 @@ final class SidebarListView: HoverView {
         return FileListController.dropKind(info, urls, into: dest) == .copy ? .copy : .move
     }
 
+    /// The place among the pinned folders whose edge `p` is at (0: before the first), or nil: on a row's middle.
+    /// The edge is a quarter of the row, as on Windows (763).
+    func pinGap(at p: NSPoint) -> Int? {
+        let rows = zip(items, rects()).filter { $0.0.kind == .pinned }.map(\.1)
+        for (i, r) in rows.enumerated() where p.x >= r.minX && p.x <= r.maxX {
+            let edge = r.height / 4
+            if p.y >= r.minY - 2, p.y < r.minY + edge { return i }
+            if p.y > r.maxY - edge, p.y <= r.maxY + 2 { return i + 1 }
+        }
+        return nil
+    }
+
     // (asked again while the pointer rests, so the edge keeps scrolling)
     override func wantsPeriodicDraggingUpdates() -> Bool { true }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { dragOperation(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dragOperation(sender) }
     override func draggingExited(_ sender: NSDraggingInfo?) {
-        dropIndex = nil
+        (dropIndex, pinGap) = (nil, nil)
         fileDrag = false
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
-        dropIndex = nil
+        (dropIndex, pinGap) = (nil, nil)
         fileDrag = false
     }
 
@@ -443,7 +529,7 @@ final class SidebarListView: HoverView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         defer {
-            dropIndex = nil
+            (dropIndex, pinGap) = (nil, nil)
             fileDrag = false
         }
         if ArchiveDrag.carries(sender) {
@@ -452,6 +538,10 @@ final class SidebarListView: HoverView {
             return true
         }
         let urls = FileListController.droppedURLs(sender)
+        if let gap = pinGap {
+            Pins.insert(Self.folders(urls), at: gap)
+            return true
+        }
         if let i = dropIndex, items[i].pinHeader {
             for d in Self.folders(urls) where !MenuActions.isPinned(d) { MenuActions.setPinned(d, true) }
             return true
@@ -465,36 +555,77 @@ final class SidebarListView: HoverView {
                 if !tags.contains(name) { tags.append(name) }
                 try? (u as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
             }
+            FileOps.notifyChanged(urls.map { $0.deletingLastPathComponent() })
             return true
         }
         if items[i].kind == .trash {
-            DispatchQueue.global(qos: .userInitiated).async {
-                let pairs = (try? FileOps.trash(urls)) ?? []
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated { FileUndo.shared.record(.moves(pairs), title: String(localized: "Move to Trash")) }
-                }
-            }
+            owner?.onTrash?(urls)
             return true
         }
         Transfer(FileListController.dropKind(sender, urls, into: dest), urls, into: dest).start(window: window) { _ in }
         return true
     }
 
+    static func pinnedTreeIndex(_ items: [SidebarView.Item], target: URL, followTree: Bool) -> Int? {
+        guard followTree else { return nil }
+        let key = SidebarView.norm(target)
+        guard items.contains(where: { $0.kind == .pinned && $0.url.map(SidebarView.norm) == key }) else { return nil }
+        return items.firstIndex { $0.kind == .tree && $0.url.map(SidebarView.norm) == key }
+    }
+
+    var pinnedTreeIndex: Int? {
+        guard AppSettings.treeFollowsPins, let target = owner?.selectedURL else { return nil }
+        return Self.pinnedTreeIndex(items, target: target, followTree: AppSettings.showsSection(.tree) && AppSettings.treeFollows)
+    }
+
     /// The selected item's box, where the lens goes.
     var selectedRect: NSRect? {
         guard hasLens else { return nil }
+        if let index = pinnedTreeIndex { return rects()[index] }
         let selected = owner?.selectedURL.map(SidebarView.norm)
         return zip(items, rects()).first { $0.0.url.map(SidebarView.norm) == selected && $0.0.kind != .header }?.1
     }
 
+    private func rowIndex(at p: NSPoint) -> Int? {
+        rects().firstIndex { $0.contains(p) }
+    }
+
     private func index(at p: NSPoint) -> Int? {
-        rects().firstIndex { $0.contains(p) }.flatMap { items[$0].kind == .header ? nil : $0 }
+        rowIndex(at: p).flatMap { items[$0].kind == .header ? nil : $0 }
+    }
+
+    override func isAccessibilityElement() -> Bool { false }
+    override func accessibilityRole() -> NSAccessibility.Role? { .list }
+    override func accessibilityLabel() -> String? { String(localized: "Sidebar") }
+    override func accessibilityChildren() -> [Any]? {
+        let rows = rects()
+        return zip(items.indices, rows).map { i, r in
+            let item = items[i]
+            let el = NSAccessibilityElement()
+            el.setAccessibilityParent(self)
+            el.setAccessibilityRole(item.kind == .header ? .group : .button)
+            el.setAccessibilityLabel(item.title)
+            if let win = window {
+                el.setAccessibilityFrame(win.convertToScreen(convert(r, to: nil)))
+            }
+            return el
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
-        let hot = hoverPoint.flatMap(index(at:))
+        let hot = hoverPoint.flatMap(rowIndex(at:))
         let selected = owner?.selectedURL.map(SidebarView.norm)
+        let preferred = pinnedTreeIndex
+        if let gap = pinGap {
+            // a line where the dragged folder will be pinned
+            let rows = zip(items, rects()).filter { $0.0.kind == .pinned }.map(\.1)
+            if let r = rows.indices.contains(gap) ? rows[gap] : rows.last {
+                p.accent.setFill()
+                NSBezierPath(roundedRect: NSRect(x: r.minX + 4, y: rows.indices.contains(gap) ? r.minY - 2 : r.maxY, width: r.width - 8, height: 2),
+                             xRadius: 1, yRadius: 1).fill()
+            }
+        }
         for (i, (item, r)) in zip(items, rects()).enumerated() {
             if item.kind == .header {
                 if item.pinHeader, fileDrag {
@@ -504,8 +635,11 @@ final class SidebarListView: HoverView {
                               font: Metrics.textXsSemibold, color: p.accent)
                     continue
                 }
-                // px_2, pt_3, pb_1, text_xs semibold, tertiary
-                Draw.text(item.title, in: NSRect(x: r.minX + 8, y: r.minY + (AppSettings.compactSidebar ? 6 : 12), width: r.width - 16, height: 16), font: Metrics.textXsSemibold, color: p.textTertiary)
+                let y = r.minY + (AppSettings.compactSidebar ? 6 : 12)
+                let color = hot == i ? p.textSecondary : p.textTertiary
+                Draw.text(item.title, in: NSRect(x: r.minX + 8, y: y, width: r.width - 32, height: 16), font: Metrics.textXsSemibold, color: color)
+                Draw.icon(item.expanded ? "chevron-down" : "chevron-right",
+                          in: NSRect(x: r.maxX - 20, y: y, width: 12, height: 16), size: 12, color: color)
                 continue
             }
             // a pin being moved: a line where it will go (after the target moving down, before it moving up)
@@ -515,7 +649,7 @@ final class SidebarListView: HoverView {
                 NSBezierPath(roundedRect: NSRect(x: r.minX + 4, y: y, width: r.width - 8, height: 2), xRadius: 1, yRadius: 1).fill()
             }
             // the selected item stands on the lens: no fill, no pill
-            let isSelected = item.url.map { SidebarView.norm($0) == selected } ?? false
+            let isSelected = preferred.map { i == $0 } ?? (item.url.map { SidebarView.norm($0) == selected } ?? false)
             if dropIndex == i {
                 // a drop target: the selection fill with an accent outline
                 Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.selection)
@@ -529,7 +663,8 @@ final class SidebarListView: HoverView {
             } else if isSelected && !p.dark {
                 Draw.roundedRect(r, radius: 14, fill: p.tabActive.withAlphaComponent(0.60))
             } else if !isSelected && hot == i {
-                Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.hover)
+                // The hover has the corners of the selection it would become: the glass lens's 14, else 6.
+                Draw.roundedRect(r, radius: hasLens && AppSettings.isGlass ? 14 : Metrics.radiusSmall, fill: p.hover)
             }
             // px_2, icon 16, gap_2, text_sm
             let iconColor: NSColor = (item.kind == .home || item.kind == .place || item.kind == .pinned || item.kind == .cloud) ? p.accent : p.textSecondary
@@ -593,12 +728,15 @@ final class SidebarListView: HoverView {
 
     /// Where the pointer went down on a pinned folder, and the pin it is over once it moved.
     private var pinPress: (index: Int, at: NSPoint)?
+    private var pressedSection: AppSettings.SidebarSection?
     override var mouseDownCanMoveWindow: Bool { false }
     private var pinTarget: Int? { didSet { if pinTarget != oldValue { needsDisplay = true } } }
 
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        pinPress = index(at: p).flatMap { items[$0].kind == .pinned ? ($0, p) : nil }
+        let i = rowIndex(at: p)
+        pressedSection = i.flatMap { items[$0].section }
+        pinPress = i.flatMap { items[$0].kind == .pinned ? ($0, p) : nil }
         pinTarget = nil
     }
 
@@ -614,13 +752,21 @@ final class SidebarListView: HoverView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        defer { pinPress = nil; pinTarget = nil }
+        defer {
+            pinPress = nil
+            pinTarget = nil
+            pressedSection = nil
+        }
         if let press = pinPress, let to = pinTarget {
             if to != press.index, let from = items[press.index].url, let onto = items[to].url { Pins.move(from, onto: onto) }
             return
         }
         let p = convert(event.locationInWindow, from: nil)
-        guard let i = index(at: p) else { return }
+        guard let i = rowIndex(at: p) else { return }
+        if let section = items[i].section {
+            if pressedSection == section { AppSettings.toggleSidebarSection(section) }
+            return
+        }
         if items[i].ejectable, let url = items[i].url, ejectRect(i).insetBy(dx: -4, dy: -4).contains(p) {
             owner?.onEject?(url)
             return
@@ -640,13 +786,20 @@ final class SidebarListView: HoverView {
 
     /// A place that is a folder (pinned, a drive, Applications, Library) gets the Windows app's
     /// sidebar menu (workspace.rs): open here / in a new tab / in a new window, pin or unpin,
-    /// copy the path, Terminal; a drive that can be ejected also offers Eject. Home, Trash and
-    /// Settings have none, as on Windows.
+    /// copy the path, Terminal; a drive that can be ejected also offers Eject. The Trash can be
+    /// opened and emptied, as in the Dock. Home and Settings have none, as on Windows.
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let i = index(at: convert(event.locationInWindow, from: nil)), let url = items[i].url, url.isFileURL,
-            items[i].kind != .trash, let owner
+        guard let i = index(at: convert(event.locationInWindow, from: nil)), let url = items[i].url, url.isFileURL, let owner
         else { return nil }
         let item = items[i]
+        if item.kind == .trash {
+            let b = MenuBuilder()
+            b.add(String(localized: "Open"), "square-arrow-out-up-right") { owner.clicked(item) }
+            b.add(String(localized: "Open in new tab"), "square-plus") { owner.onOpenInNewTab?(url) }
+            b.separator()
+            b.add(String(localized: "Empty Trash…"), "trash") { [weak self] in TrashBin.empty(window: self?.window) }
+            return b.done()
+        }
         let b = owner.folderMenu(url, pinnable: item.kind != .drive) { owner.clicked(item) }
         // a cloud folder, a drive, Applications or Library can be hidden on its own (issue 141)
         if [.cloud, .drive, .place].contains(item.kind) {
@@ -680,6 +833,15 @@ enum Pins {
 
     static func save(_ urls: [URL]) {
         UserDefaults.standard.set(urls.map(\.path), forKey: key)
+    }
+
+    /// Pins `urls` before the pin at `i` (the count: after the last); one pinned already moves there.
+    static func insert(_ urls: [URL], at i: Int) {
+        func same(_ a: URL, _ b: URL) -> Bool { a.standardizedFileURL.path == b.standardizedFileURL.path }
+        let list = load(), i = min(max(i, 0), list.count)
+        func rest(_ part: ArraySlice<URL>) -> [URL] { part.filter { p in !urls.contains { same($0, p) } } }
+        save(rest(list[..<i]) + urls + rest(list[i...]))
+        NotificationCenter.default.post(name: .rfPinsChanged, object: nil)
     }
 
     /// `from` takes the place of `onto` (by path: the drawn list may be from before).

@@ -66,6 +66,7 @@ pub trait HostPort: Send + Sync + 'static {
     fn click(&self, req: &ClickRequest, expect: OwnerRef) -> ClickOutcome;
     /// The rectangles (screen coordinates) the interface has drawn the icons at, for `Shell_NotifyIconGetRect`.
     fn set_icon_rects(&self, rects: &[(IconId, wire::Rect)]);
+    fn set_fallback_rect(&self, rect: Option<wire::Rect>);
 }
 
 impl HostPort for TrayView {
@@ -80,6 +81,9 @@ impl HostPort for TrayView {
     }
     fn set_icon_rects(&self, rects: &[(IconId, wire::Rect)]) {
         TrayView::set_icon_rects(self, rects)
+    }
+    fn set_fallback_rect(&self, rect: Option<wire::Rect>) {
+        TrayView::set_fallback_rect(self, rect)
     }
 }
 
@@ -116,7 +120,7 @@ pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The wire event a click of the strip is. Hover is not here: the strip does not send it.
+/// The wire event a click or a hover of the strip is.
 pub fn host_event(kind: ClickKind) -> HostEvent {
     match kind {
         ClickKind::Left => HostEvent::LeftClick,
@@ -125,7 +129,17 @@ pub fn host_event(kind: ClickKind) -> HostEvent {
         ClickKind::Middle => HostEvent::MiddleClick,
         ClickKind::KeySelect => HostEvent::KeyboardSelect,
         ClickKind::KeyContext => HostEvent::ContextMenuKey,
+        ClickKind::HoverIn => HostEvent::HoverIn,
+        ClickKind::HoverMove => HostEvent::HoverMove,
+        ClickKind::HoverOut => HostEvent::HoverOut,
     }
+}
+
+/// The options a strip event is delivered with. A hover tells the program that the pointer moves over its icon (what QQ's unread list
+/// waits for, issue 3084) but does not ask for the rich popup pair, as Windows 11's own tray does not: a program that answers it with
+/// a plain tooltip (every WPF one that uses Hardcodet's NotifyIcon) put that over the strip's own.
+pub fn click_options(_kind: ClickKind) -> ClickOptions {
+    ClickOptions { rich_popups: false }
 }
 
 /// What a click's outcome means for [`Feed::deliver_click`]: false when the icon is not there (any more), or is another program's now.
@@ -182,10 +196,13 @@ struct PathEntry {
     tries: u8,
 }
 
-/// The buttons of its own that the dock's right island draws (`right.rs`: `dock-network` and `dock-volume`, always; `dock-battery` on a
-/// machine with a battery, issue 149). A notification icon that is Windows' own indicator for one of these is left out of the strip (see
-/// `rf_win::trayhost::own_icons`): the dock already shows it. If the right island ever hides one of its buttons or gets a battery,
-/// this is the one place to change (a test reads `right.rs` and fails when the two disagree).
+/// The buttons of its own that the dock's right island draws by default (`right.rs`: `dock-network` and `dock-volume`; `dock-battery`
+/// on a machine with a battery, issue 149; and its Windows Security button). A notification icon that is Windows' own indicator for
+/// one of these is left out of the strip (see `rf_win::trayhost::own_icons`): the dock already shows it. The user can hide any of
+/// them (Settings > Dock > "Durum simgeleri"), and then Windows' own icon is the only one and stays in the strip and its ^ panel
+/// (issue 2741): `right.rs` tells the feed which buttons it draws now ([`set_buttons_shown`]) each time it works them out, and a
+/// change wakes the pump, since hiding a button is no tray event and the strip would otherwise keep the old answer until some
+/// program happened to change its icon. The defaults hold until then.
 pub const OWN_BUTTONS: OwnButtons = OwnButtons { volume: true, network: true, power: true };
 
 /// The Windows directory (`C:\Windows`), where the programs of Windows itself live.
@@ -208,6 +225,8 @@ pub struct Converter {
     paths: Box<dyn PathResolver>,
     /// Which of Windows' own indicators the dock shows as buttons, and where Windows is: what [`own_icons::duplicate_of`] needs.
     buttons: OwnButtons,
+    /// Whether the dock shows its Windows Security button now (issue 2741).
+    security_shown: bool,
     windows_dir: String,
     /// What the last [`Converter::convert`] saw, as counts (for one log line; see [`FeedCounts`]).
     counts: FeedCounts,
@@ -227,6 +246,7 @@ impl Converter {
         Converter {
             paths,
             buttons: OWN_BUTTONS,
+            security_shown: true,
             windows_dir: windows_dir(),
             counts: FeedCounts::default(),
             epoch: 0,
@@ -241,6 +261,12 @@ impl Converter {
     pub fn with_epoch(mut self, epoch: u32) -> Converter {
         self.epoch = epoch;
         self
+    }
+
+    /// The buttons the right island draws now, told by the feed before each rebuild (issue 2741).
+    pub fn set_shown(&mut self, buttons: OwnButtons, security_shown: bool) {
+        self.buttons = buttons;
+        self.security_shown = security_shown;
     }
 
     /// For tests: other buttons and another Windows directory.
@@ -296,6 +322,18 @@ impl Converter {
     /// Whether the dock already shows this icon as a button of its own (a Windows indicator whose button is there): see
     /// `rf_win::trayhost::own_icons`. Only the three indicator GUIDs ever cost a process lookup.
     fn duplicates_own_button(&mut self, ic: &rf_win::trayhost::TrayIcon) -> bool {
+        // Windows Security's icon is told by its program (no GUID of the indicator family): only that program's icons are looked up
+        if ic.owner_exe.trim().eq_ignore_ascii_case(own_icons::SECURITY_PROGRAM) {
+            if !self.security_shown {
+                return false;
+            }
+            let path = self.owner_path(ic);
+            let owner = match path.as_deref() {
+                Some(p) => Owner::Path(p),
+                None => Owner::Name(&ic.owner_exe),
+            };
+            return own_icons::is_security_program(owner, &self.windows_dir);
+        }
         let WireKey::Guid(guid) = ic.key else { return false };
         if !own_icons::needs_owner_check(Some(&guid)) {
             return false;
@@ -389,7 +427,6 @@ struct Published {
     owners: HashMap<IconKey, OwnerRef>,
 }
 
-#[derive(Default)]
 struct Inner {
     port: Option<Arc<dyn HostPort>>,
     published: Option<Published>,
@@ -400,6 +437,10 @@ struct Inner {
     subs: Vec<(u64, Arc<Slot>)>,
     next_sub: u64,
     pump: Option<Pump>,
+    /// Wakes the pump for a rebuild that no tray event asked for (the island's buttons changed, issue 2741).
+    wake: Option<Sender<()>>,
+    /// The island's buttons as last told ([`Feed::set_buttons_shown`]): the three indicators, and Windows Security.
+    shown: (OwnButtons, bool),
 }
 
 pub struct Feed {
@@ -418,6 +459,23 @@ impl Feed {
     /// The icons now, or `None` while no host is attached (or it is in log-only mode). A copy of what the pump stored.
     pub fn snapshot(&self) -> Option<TraySnapshot> {
         self.lock().published.as_ref().map(|p| (*p.snap).clone())
+    }
+
+    /// Which of its own buttons the right island draws now (`right.rs`, issue 2741). A change wakes the pump: the strip is rebuilt
+    /// with the new answer at once, so a button the user hid gives Windows' own icon back to the strip and its ^ panel instead of
+    /// the icon vanishing from both. Told on every draw of the island, so an unchanged answer wakes nobody.
+    pub fn set_buttons_shown(&self, buttons: OwnButtons, security_shown: bool) {
+        let wake = {
+            let mut g = self.lock();
+            if g.shown == (buttons, security_shown) {
+                return;
+            }
+            g.shown = (buttons, security_shown);
+            g.wake.clone()
+        };
+        if let Some(wake) = wake {
+            let _ = wake.send(());
+        }
     }
 
     /// Whether a host is attached (log-only or not).
@@ -490,12 +548,17 @@ impl Feed {
         };
         if !log_only {
             let feed = self.clone();
-            let spawned = std::thread::Builder::new().name("rf-tray-feed".into()).spawn(move || run_pump(feed, port, events, quit_rx, paths, gap, epoch));
+            let (wake_tx, wake_rx) = crossbeam_channel::unbounded::<()>();
+            // (the wake is in place before the pump starts, so a change told while it makes its first snapshot is not lost)
+            self.lock().wake = Some(wake_tx);
+            let spawned = std::thread::Builder::new().name("rf-tray-feed".into()).spawn(move || run_pump(feed, port, events, wake_rx, quit_rx, paths, gap, epoch));
             match spawned {
                 Ok(thread) => self.lock().pump = Some(Pump { quit: quit_tx, thread: Some(thread) }),
                 Err(e) => {
                     log::warn!("tray feed: the pump thread could not start: {e}");
-                    self.lock().port = None;
+                    let mut g = self.lock();
+                    g.port = None;
+                    g.wake = None;
                 }
             }
         }
@@ -516,6 +579,7 @@ impl Feed {
                 return;
             }
             g.port = None;
+            g.wake = None;
             g.pump.take()
         };
         if let Some(mut p) = pump {
@@ -550,10 +614,79 @@ impl Feed {
         let (Some(port), Some(owner)) = (port, owner) else { return false };
         let at = Point { x: click.at.0, y: click.at.1 };
         // (a click from the keyboard carries the icon's corner as `at`: the engine anchors those events at `icon_top_left`)
-        let req = ClickRequest { id, event: host_event(click.kind), cursor: at, icon_top_left: at, opts: ClickOptions::default() };
+        let req = ClickRequest { id, event: host_event(click.kind), cursor: at, icon_top_left: at, opts: click_options(click.kind) };
         let outcome = port.click(&req, owner);
         log::debug!("tray feed: click {:?} -> {:?}", click.kind, outcome);
         icon_was_there(outcome)
+    }
+
+    /// Whether a live (non-log-only) tray host is currently attached.
+    pub fn has_host(&self) -> bool {
+        self.lock().port.as_ref().is_some_and(|p| !p.log_only())
+    }
+
+    /// Delivers a tray icon click directly to a running program's icon in the attached tray host.
+    /// Matches both GUID-keyed and HWND-keyed icons by resolved full executable path first and by file name second,
+    /// skipping dead/stale icons and returning `true` only when at least one callback message was actually sent.
+    pub fn click_program(&self, target_exe: &std::path::Path, kind: ClickKind, at: (i32, i32)) -> bool {
+        let port = self.lock().port.clone();
+        let Some(port) = port else { return false };
+        if port.log_only() {
+            return false;
+        }
+        Self::click_program_in(&*port, target_exe, kind, at, |pid| {
+            rf_win::tasklist::process_exe_path(pid).map(|p| p.to_string_lossy().into_owned())
+        })
+    }
+
+    fn click_program_in(
+        port: &dyn HostPort,
+        target_exe: &std::path::Path,
+        kind: ClickKind,
+        at: (i32, i32),
+        mut resolve_path: impl FnMut(u32) -> Option<String>,
+    ) -> bool {
+        let want_full = normalize_target_path(target_exe);
+        let want_name = target_exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if want_name.is_empty() {
+            return false;
+        }
+        let snap = port.snapshot();
+        let mut candidates: Vec<((u8, bool), IconId, OwnerRef)> = Vec::new();
+        for ic in &snap.icons {
+            if ic.callback.is_none() || ic.owner_pid == 0 {
+                continue;
+            }
+            let resolved = resolve_path(ic.owner_pid);
+            let rank = if let Some(ref p) = resolved {
+                if normalize_target_path(std::path::Path::new(p)) == want_full {
+                    2
+                } else if path_is_program(p, &want_name) {
+                    1
+                } else {
+                    0
+                }
+            } else if !ic.owner_exe.trim().is_empty() && ic.owner_exe.trim().eq_ignore_ascii_case(&want_name) {
+                1
+            } else {
+                0
+            };
+            if rank > 0 {
+                candidates.push(((rank, !ic.hidden()), ic.id, (ic.hwnd_handle(), ic.owner_pid)));
+            }
+        }
+        // Prefer exact full-path matches and visible icons first.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let pt = Point { x: at.0, y: at.1 };
+        let event = host_event(kind);
+        let opts = click_options(kind);
+        for (_, id, owner) in candidates {
+            let req = ClickRequest { id, event, cursor: pt, icon_top_left: pt, opts };
+            if matches!(port.click(&req, owner), ClickOutcome::Sent(n) if n > 0) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Tells the host where the icons are on the screen now.
@@ -572,6 +705,19 @@ impl Feed {
             })
             .collect();
         port.set_icon_rects(&list);
+    }
+
+    pub fn report_fallback_rect(&self, rect: Option<Rect>) {
+        let port = self.lock().port.clone();
+        if let Some(port) = port {
+            port.set_fallback_rect(rect.map(wire_rect));
+        }
+    }
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Inner { port: None, published: None, epoch: 0, seq: 0, subs: Vec::new(), next_sub: 0, pump: None, wake: None, shown: (OWN_BUTTONS, true) }
     }
 }
 
@@ -596,12 +742,14 @@ impl Drop for Attachment {
     }
 }
 
-fn run_pump(feed: Arc<Feed>, port: Arc<dyn HostPort>, events: Receiver<TrayEvent>, quit: Receiver<()>, paths: Box<dyn PathResolver>, gap: Duration, epoch: u32) {
+fn run_pump(feed: Arc<Feed>, port: Arc<dyn HostPort>, events: Receiver<TrayEvent>, wake: Receiver<()>, quit: Receiver<()>, paths: Box<dyn PathResolver>, gap: Duration, epoch: u32) {
     let mut conv = Converter::new(paths).with_epoch(epoch);
     // (what the strip is made of, as counts: said in the log when it changes, so that a run tells whether the duplicate rule found
     // anything (`left_out`) and how many icons are Explorer's own or carry a GUID, which is what the rule goes by)
     let mut said = FeedCounts::default();
     let mut rebuild = |conv: &mut Converter| {
+        let (buttons, security_shown) = feed.lock().shown;
+        conv.set_shown(buttons, security_shown);
         let icons = conv.convert(&port.snapshot());
         if conv.counts() != said {
             said = conv.counts();
@@ -619,6 +767,7 @@ fn run_pump(feed: Arc<Feed>, port: Arc<dyn HostPort>, events: Receiver<TrayEvent
         }
         crossbeam_channel::select! {
             recv(quit) -> _ => return,
+            recv(wake) -> _ => {}
             recv(events) -> msg => {
                 if msg.is_err() {
                     // (the host's queue is gone: nothing more will come)
@@ -628,6 +777,7 @@ fn run_pump(feed: Arc<Feed>, port: Arc<dyn HostPort>, events: Receiver<TrayEvent
         }
         // everything queued is one rebuild; hints are read BEFORE the model so that a change that lands meanwhile wakes us again
         while events.try_recv().is_ok() {}
+        while wake.try_recv().is_ok() {}
         rebuild(&mut conv);
     }
 }
@@ -644,6 +794,11 @@ pub fn attach(view: TrayView, events: Receiver<TrayEvent>) -> Attachment {
     global().attach(Arc::new(view), events, Box::new(RealPaths), GAP)
 }
 
+/// The right island tells the feed which of its own buttons it draws now (issue 2741; [`Feed::set_buttons_shown`]).
+pub(super) fn set_buttons_shown(buttons: OwnButtons, security_shown: bool) {
+    global().set_buttons_shown(buttons, security_shown);
+}
+
 pub(super) fn snapshot() -> Option<TraySnapshot> {
     global().snapshot()
 }
@@ -656,8 +811,26 @@ pub(super) fn deliver_click(key: IconKey, click: TrayClick) -> bool {
     global().deliver_click(key, click)
 }
 
+pub(super) fn has_host() -> bool {
+    global().has_host()
+}
+
+pub(super) fn click_program(path: &std::path::Path, kind: ClickKind, at: (i32, i32)) -> bool {
+    global().click_program(path, kind, at)
+}
+
+fn normalize_target_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.replace('/', "\\").to_lowercase()
+}
+
 pub(super) fn report_icon_rects(rects: &[(IconKey, Rect)]) {
     global().report_icon_rects(rects);
+}
+
+pub(super) fn report_fallback_rect(rect: Option<Rect>) {
+    global().report_fallback_rect(rect);
 }
 
 #[cfg(test)]
@@ -780,6 +953,10 @@ mod tests {
         assert!(right.contains("\"dock-volume\"") && right.contains("\"dock-network\""));
         assert!(right.contains("\"dock-battery\""), "the battery button (issue 149)");
         assert_eq!(OWN_BUTTONS, OwnButtons { volume: true, network: true, power: true });
+        // and the island tells the feed the buttons it draws now, so hiding one gives Windows' icon back (issue 2741)
+        for told in ["set_buttons_shown", "Status::Volume", "Status::Network", "Status::Battery", "Status::Security"] {
+            assert!(right.contains(told), "right.rs tells the feed about {told}");
+        }
     }
 
     #[test]
@@ -886,8 +1063,14 @@ mod tests {
             (ClickKind::Middle, HostEvent::MiddleClick),
             (ClickKind::KeySelect, HostEvent::KeyboardSelect),
             (ClickKind::KeyContext, HostEvent::ContextMenuKey),
+            (ClickKind::HoverIn, HostEvent::HoverIn),
+            (ClickKind::HoverMove, HostEvent::HoverMove),
+            (ClickKind::HoverOut, HostEvent::HoverOut),
         ] {
             assert_eq!(host_event(k), e);
+        }
+        for k in [ClickKind::HoverIn, ClickKind::HoverMove, ClickKind::HoverOut, ClickKind::Left] {
+            assert!(!click_options(k).rich_popups, "the strip draws the tooltip, the program is not asked for one");
         }
         assert!(icon_was_there(ClickOutcome::Sent(2)));
         assert!(icon_was_there(ClickOutcome::NoCallback));
@@ -925,6 +1108,29 @@ mod tests {
             assert!(std::time::Instant::now() < end, "the feed never reached the expected state");
             let _ = rx.recv_timeout(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn hiding_a_status_button_gives_windows_own_icon_back_to_the_strip() {
+        // issue 2741: the island's volume and Security buttons are drawn, so Windows' own icons are left out; the user hides both
+        // buttons and no tray event follows, yet the icons must come back to the strip (and so to its ^ panel) at once
+        use own_icons::SystemIcon::Volume;
+        let h = FakeHost::new(false);
+        h.add(&system_spec(1, 10, "explorer.exe", Volume));
+        h.add(&spec(2, 0, 20, "SecurityHealthSystray.exe", "Windows Security"));
+        let paths = [(10, "C:\\Windows\\explorer.exe"), (20, "C:\\Windows\\System32\\SecurityHealthSystray.exe")];
+        let feed = Feed::new();
+        let (_sub, rx) = counter(&feed);
+        let _attached = attach_fake(&feed, &h, table(&paths).0);
+        let snap = wait_for(&feed, &rx, |s| s.is_some());
+        assert_eq!(snap.unwrap().icons.len(), 0, "both icons duplicate a drawn button");
+        feed.set_buttons_shown(OwnButtons { volume: false, network: true, power: true }, false);
+        let snap = wait_for(&feed, &rx, |s| s.as_ref().is_some_and(|s| s.icons.len() == 2));
+        assert_eq!(snap.unwrap().icons.len(), 2, "the hidden buttons' icons are back");
+        // and drawing the buttons again leaves them out again
+        feed.set_buttons_shown(OWN_BUTTONS, true);
+        let snap = wait_for(&feed, &rx, |s| s.as_ref().is_some_and(|s| s.icons.is_empty()));
+        assert!(snap.unwrap().icons.is_empty());
     }
 
     #[test]
@@ -1309,6 +1515,43 @@ mod tests {
         assert_eq!(seen.len(), before, "no lookup on the caller's thread");
         let me = std::thread::current().id();
         assert!(seen.iter().all(|(id, name)| *id != me && name.as_deref() == Some("rf-tray-feed")), "{seen:?}");
+    }
+
+    #[test]
+    fn click_program_matches_guid_and_hwnd_icons_skips_dead_owners_and_requires_sent_messages() {
+        let h = FakeHost::new(false);
+        let mut guid_qq = spec(0x100, 1, 10, "QQ.exe", "QQ");
+        guid_qq.guid = Some(WireGuid::from_parts(0x11223344, 0x5566, 0x7788, [1, 2, 3, 4, 5, 6, 7, 8]));
+        h.add(&guid_qq);
+        h.owners.add_window(0x100, 10);
+
+        // Weixin: first icon is stale (owner gone), second is live with matching basename only.
+        h.add(&spec(0x200, 1, 20, "Weixin.exe", "old"));
+        h.owners.remove_window(0x200);
+        h.add(&spec(0x201, 2, 21, "Weixin.exe", "live"));
+        h.owners.add_window(0x201, 21);
+
+        // Unrelated app must never be touched.
+        h.add(&spec(0x300, 1, 30, "chrome.exe", "Chrome"));
+        h.owners.add_window(0x300, 30);
+
+        let paths: HashMap<u32, String> = HashMap::from([
+            (10, r"C:\Program Files\Tencent\QQNT\QQ.exe".into()),
+            (20, r"C:\Program Files\Tencent\Weixin\Weixin.exe".into()),
+            (30, r"C:\Program Files\Google\Chrome\Application\chrome.exe".into()),
+        ]);
+
+        // GUID-keyed QQ icon is clicked with the provided pointer position.
+        assert!(Feed::click_program_in(&h.view, std::path::Path::new(r"C:\Program Files\Tencent\QQNT\QQ.exe"), ClickKind::Left, (320, 900), |pid| paths.get(&pid).cloned()));
+        assert!(h.owners.sent().iter().any(|s| s.0 == 0x100));
+
+        // Stale Weixin icon (pid 20) is skipped and live Weixin icon (pid 21, basename fallback) is clicked.
+        assert!(Feed::click_program_in(&h.view, std::path::Path::new(r"C:\Program Files\Tencent\Weixin\Weixin.exe"), ClickKind::Left, (400, 900), |pid| paths.get(&pid).cloned()));
+        assert!(h.owners.sent().iter().any(|s| s.0 == 0x201));
+        assert!(!h.owners.sent().iter().any(|s| s.0 == 0x300), "unrelated app icon was not clicked");
+
+        // Program not in tray returns false.
+        assert!(!Feed::click_program_in(&h.view, std::path::Path::new(r"C:\Apps\Other.exe"), ClickKind::Left, (0, 0), |pid| paths.get(&pid).cloned()));
     }
 
     fn code() -> String {

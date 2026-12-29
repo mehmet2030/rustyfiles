@@ -8,20 +8,22 @@
 //!
 //! THE RULE. A part runs when the dock switch is on AND the part's own value is not false ([`runs`]). The own values stay in the
 //! settings file under the names they always had (`shell_desktop_cover`, `shell_hide_taskbar`, `shell_win_key`, `shell_own_switcher`,
-//! `shell_tray_host`) as TROUBLESHOOTING OVERRIDES: the Dock page shows no switch for them. Their default is true.
+//! `shell_tray_host`, `shell_volume_keys`). Their default is true, so the one switch still brings everything.
 //!
-//! THE ONE EXCEPTION, since 2026-11-15: the desktop. Its own value has a switch on the Masaüstü page ("Windows'un kendi masaüstünü
-//! kullan"), because Windows' desktop under the dock is a thing people want on purpose (another program arranges their desktop,
-//! issue 26) and the dock works with it. A desktop that is off is therefore not reported as "held off": with nothing else held,
-//! the Dock page shows no line and no "Hepsini aç" (which, where it is shown, turns everything on, the desktop too).
+//! EACH PART HAS A SWITCH, since the settings redesign's M28 (design 6.1, the owner's decision): the overrides were the most asked
+//! thing on the Dock (Alt+Tab off, ~20 people; Win+Shift+S and Win+V for other tools; D4131: "I'm unable to see an option for it").
+//! Each part's switch is on the page of what it replaces (the taskbar on Dock, the Windows key on Start and search, Alt+Tab on its
+//! page, the tray and the volume keys on Tray, the desktop on Desktop, which had its switch since 2026-11-15, issue 26), and the
+//! Dock page mirrors all six under the one switch as "What the Dock takes over". The line "the settings file holds these off" and
+//! its "Hepsini aç" went with that: a part held off shows its switch off.
 //!
 //! FILES FROM BEFORE. The old default was false, but a file only holds `= false` when it was written whole (the first run, or a build
 //! from before the settings were saved key by key); a file that existed earlier and was saved since holds `dock_enabled = true` and no
 //! part at all. So the file cannot tell "the user chose this" from "the old default", and the rule is made so that an update never
 //! gives anyone a keyboard hook or a hidden taskbar they have not seen: a false is read as "held off", and so is a part that a file
 //! with the dock on does not name, as long as the file has no `dock_one_switch` marker (`Settings::migrate`; the first save writes
-//! the marker and the held values, so the hold outlives the marker). The Dock page says in one line which parts the file holds off
-//! ([`held_off`]), and one button clears them ([`clear_overrides`]). A file with the dock off, or a new install, gives every part with
+//! the marker and the held values, so the hold outlives the marker). Such a part shows its switch off under the Dock switch. A file
+//! with the dock off, or a new install, gives every part with
 //! the dock when it is turned on: that is the user turning on the one switch, with its description in front of them. A part's own
 //! value that cannot be read is a false too (`Settings::parse_lenient`).
 //!
@@ -31,122 +33,50 @@
 use crate::settings::Settings;
 use crate::t;
 
-/// One of the things the one switch starts besides the islands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Part {
-    /// Our desktop over Explorer's (`shell/cover.rs`).
-    Desktop,
-    /// Explorer's taskbar hidden while the dock runs, the dock taking its edge (`shell/taskbar_hide.rs`).
-    Taskbar,
-    /// A tap of the Windows key opens our Start panel (`shell/keylayer.rs`).
-    WinKey,
-    /// Alt+Tab opens our switcher (`shell/keylayer.rs`).
-    Switcher,
-    /// The programs' tray icons, taken by our own tray host and shown in the dock (`shell/trayhost.rs`).
-    TrayHost,
+pub use rf_settings::dock_parts::Part;
+
+/// A dock the guard started as the Windows shell IS the shell (the desktop, Start, the tray, the keys): it runs with the Dock's switch
+/// on whatever the file says. Issue 1085: with `dock_enabled = false` the shell's host ran with its parts off, and turning the switch
+/// off stopped the host, which the guard started again at once. Applied to this process's copy of the settings where it reads them.
+pub fn hold_on_as_shell(s: &mut Settings) {
+    hold_on(std::env::var_os(rf_win::shellhost::ready::VAR).is_some(), s);
 }
 
-impl Part {
-    /// In the order the dock has always listed them (the order of `Keys::shell`).
-    pub const ALL: [Part; 5] = [Part::Desktop, Part::Taskbar, Part::WinKey, Part::Switcher, Part::TrayHost];
-
-    /// The name of the part's own value in the settings file (the tests tie it to the struct).
-    pub fn field(self) -> &'static str {
-        match self {
-            Part::Desktop => "shell_desktop_cover",
-            Part::Taskbar => "shell_hide_taskbar",
-            Part::WinKey => "shell_win_key",
-            Part::Switcher => "shell_own_switcher",
-            Part::TrayHost => "shell_tray_host",
-        }
-    }
-
-    /// A short word for the status file (never shown).
-    pub fn token(self) -> &'static str {
-        match self {
-            Part::Desktop => "desktop",
-            Part::Taskbar => "taskbar",
-            Part::WinKey => "winkey",
-            Part::Switcher => "switcher",
-            Part::TrayHost => "tray",
-        }
-    }
-
-    pub fn from_token(token: &str) -> Option<Part> {
-        Part::ALL.into_iter().find(|p| p.token() == token)
-    }
-
-    /// The part whose own value is called `name` in the settings file.
-    pub fn from_field(name: &str) -> Option<Part> {
-        Part::ALL.into_iter().find(|p| p.field() == name)
-    }
-
-    /// The part's own value: what the file says about it (true when it says nothing).
-    pub fn own_value(self, s: &Settings) -> bool {
-        match self {
-            Part::Desktop => s.shell_desktop_cover,
-            Part::Taskbar => s.shell_hide_taskbar,
-            Part::WinKey => s.shell_win_key,
-            Part::Switcher => s.shell_own_switcher,
-            Part::TrayHost => s.shell_tray_host,
-        }
-    }
-
-    pub fn set_own_value(self, s: &mut Settings, on: bool) {
-        match self {
-            Part::Desktop => s.shell_desktop_cover = on,
-            Part::Taskbar => s.shell_hide_taskbar = on,
-            Part::WinKey => s.shell_win_key = on,
-            Part::Switcher => s.shell_own_switcher = on,
-            Part::TrayHost => s.shell_tray_host = on,
-        }
-    }
-
-    /// What the part is called in a sentence ("... holds off: Windows tuşu, Alt+Tab").
-    pub fn label(self) -> &'static str {
-        match self {
-            Part::Desktop => t!("masaüstü"),
-            Part::Taskbar => t!("görev çubuğunu gizleme"),
-            Part::WinKey => t!("Windows tuşu"),
-            Part::Switcher => t!("Alt+Tab"),
-            Part::TrayHost => t!("tepsi simgeleri"),
-        }
+/// [`hold_on_as_shell`], told whether this process is the shell. Its own desktop too: there is no Explorer desktop under the shell, and
+/// "use Windows' own desktop" (`shell_desktop_cover` off) left the screen black (issue 812).
+fn hold_on(as_shell: bool, s: &mut Settings) {
+    if as_shell {
+        s.dock_enabled = true;
+        s.shell_desktop_cover = true;
+        // (no Explorer taskbar under the shell: desktop only would leave the session with no Start, tray or taskbar)
+        s.desktop_only = false;
     }
 }
 
-/// Whether the part runs with these settings: the one switch is on and the part is not held off by its own value.
+/// Whether the host process is wanted at all: the Dock switch, or desktop only (`desktop_only`, Settings -> Desktop).
+pub fn host_wanted(s: &Settings) -> bool {
+    s.dock_enabled || s.desktop_only
+}
+
+/// Whether the Dock itself runs: its switch is on and desktop only is not. Desktop only wins over the Dock switch, so turning it
+/// on takes the islands and the other parts away and turning it off brings the Dock back as the switch says.
+pub fn dock_runs(s: &Settings) -> bool {
+    s.dock_enabled && !s.desktop_only
+}
+
+/// Whether the part runs with these settings. The desktop runs with the Dock (its own value not held off) or on its own under
+/// desktop only, which is itself the ask for our desktop, so the cover's own value does not hold it off there. Every other part
+/// runs only with the Dock.
 pub fn runs(s: &Settings, part: Part) -> bool {
-    s.dock_enabled && part.own_value(s)
+    match part {
+        Part::Desktop => s.desktop_only || (s.dock_enabled && part.own_value(s)),
+        _ => dock_runs(s) && part.own_value(s),
+    }
 }
 
 /// [`runs`] for every part, in [`Part::ALL`] order.
-pub fn run_flags(s: &Settings) -> [bool; 5] {
+pub fn run_flags(s: &Settings) -> [bool; 6] {
     Part::ALL.map(|p| runs(s, p))
-}
-
-/// The parts the file holds off (own value false), whether or not the switch is on.
-pub fn held_off(s: &Settings) -> Vec<Part> {
-    Part::ALL.into_iter().filter(|p| !p.own_value(s)).collect()
-}
-
-/// "Hepsini aç": every override cleared, so every part follows the switch (the desktop too: the button is shown for a file that
-/// holds parts off from before the one switch, and one press has to give the whole dock).
-pub fn clear_overrides(s: &mut Settings) {
-    for p in Part::ALL {
-        p.set_own_value(s, true);
-    }
-}
-
-/// The one line the Dock page shows when the file holds parts off, or `None` when it holds none. Shown only while the switch is on:
-/// with the dock off nothing runs either way, and the line is for the moment the user turns it on.
-pub fn held_off_line(s: &Settings) -> Option<String> {
-    // (the desktop has its own switch on the Masaüstü page: a desktop that is off is a choice, not a thing to report)
-    let held: Vec<Part> = held_off(s).into_iter().filter(|p| *p != Part::Desktop).collect();
-    if !s.dock_enabled || held.is_empty() {
-        return None;
-    }
-    let labels: Vec<&str> = held.iter().map(|p| p.label()).collect();
-    Some(format!("{} {}", t!("Ayar dosyası şunları kapalı tutuyor, bu yüzden çalışmıyor:"), labels.join(", ")))
 }
 
 // ---------------------------------------------------------------- the texts of the one switch
@@ -171,13 +101,15 @@ pub fn taskbar_warning() -> &'static str {
     t!("Windows'un hiçbir görev çubuğu ayarı değiştirilmez. Görev çubuğu, Dock durunca geri gelir. Dock beklenmedik biçimde ölürse küçük bir yardımcı program (rustyfiles-shellguard.exe) onu bir iki saniye içinde geri getirir; yardımcı çalışmıyorsa görev çubuğu hiç gizlenmez.")
 }
 
-/// The line on the Masaüstü page: the desktop has no switch of its own.
-pub fn desktop_comes_with_the_dock() -> &'static str {
-    t!("Masaüstü Dock'la birlikte gelir: açıp kapatmak için Dock sayfasındaki Dock anahtarı kullanılır. Burada yalnızca masaüstünün kendi seçimleri vardır.")
+/// The line under the Dock switch while desktop only is on: the switch reads on and nothing appears, so the page says why and
+/// where the switch that brings the Dock back is. None while desktop only is off.
+pub fn desktop_only_note(s: &Settings) -> Option<&'static str> {
+    s.desktop_only.then(|| t!("Yalnızca masaüstü açık: Dock, bu anahtar açık olsa bile çalışmaz. Dock'u geri getirmek için Masaüstü sayfasındaki \"Yalnızca rustyfiles masaüstünü kullan\" anahtarını kapatın."))
 }
 
-pub fn clear_button() -> &'static str {
-    t!("Hepsini aç")
+/// The line on the Masaüstü page: the desktop comes with the Dock, or on its own under desktop only.
+pub fn desktop_comes_with_the_dock() -> &'static str {
+    t!("Masaüstü Dock'la birlikte gelir: açıp kapatmak için Dock sayfasındaki Dock anahtarı kullanılır. Dock olmadan yalnızca masaüstü için aşağıdaki anahtar açılır.")
 }
 
 // ---------------------------------------------------------------- a part that could not start
@@ -228,6 +160,7 @@ impl Why {
             (Why::NotStarted, Part::Taskbar) => t!("Görev çubuğunu gizleme başlatılamadı."),
             (Why::NotStarted, Part::WinKey | Part::Switcher) => t!("Windows tuşu ve Alt+Tab başlatılamadı."),
             (Why::NotStarted, Part::TrayHost) => t!("Tepsi simgeleri toplanamıyor: tepsi penceresi kurulamadı."),
+            (Why::NotStarted, Part::VolumeKeys) => t!("Ses ve medya tuşları başlatılamadı."),
         };
         format!("{what} {}", t!("Diğer parçalar çalışmaya devam ediyor."))
     }
@@ -251,8 +184,24 @@ mod tests {
     use super::*;
     use crate::dock_page::while_turkish;
 
+    /// Issue 812: as the shell there is no Explorer desktop, so "use Windows' own desktop" left a black screen: the shell runs with
+    /// its own desktop, and the Dock's switch on, whatever the file says. Outside the shell nothing changes.
+    #[test]
+    fn as_the_shell_the_dock_and_its_desktop_run_whatever_the_file_says() {
+        let mut s = Settings { dock_enabled: false, shell_desktop_cover: false, desktop_only: true, ..Default::default() };
+        hold_on(false, &mut s);
+        assert!(!s.dock_enabled && !s.shell_desktop_cover && s.desktop_only);
+        hold_on(true, &mut s);
+        assert!(s.dock_enabled && s.shell_desktop_cover && !s.desktop_only, "as the shell, desktop only would leave no Start, tray or taskbar");
+    }
+
     fn on() -> Settings {
         Settings { dock_enabled: true, ..Default::default() }
+    }
+
+    /// The parts the file holds off (own value false): each shows its switch off under the Dock switch (M28).
+    fn held_off(s: &Settings) -> Vec<Part> {
+        Part::ALL.into_iter().filter(|p| !p.own_value(s)).collect()
     }
 
     fn with(part: Part, value: bool) -> Settings {
@@ -270,8 +219,30 @@ mod tests {
             assert!(!runs(&d, p), "{p:?} must not run while the switch is off");
             assert!(runs(&on(), p), "{p:?} runs with the switch");
         }
-        assert_eq!(run_flags(&d), [false; 5]);
-        assert_eq!(run_flags(&on()), [true; 5]);
+        assert_eq!(run_flags(&d), [false; 6]);
+        assert_eq!(run_flags(&on()), [true; 6]);
+    }
+
+    #[test]
+    fn desktop_only_runs_the_desktop_alone_whatever_the_dock_switch_says() {
+        // off by default, and the host is not wanted for it alone
+        let d = Settings::default();
+        assert!(!d.desktop_only && !host_wanted(&d) && !dock_runs(&d));
+        // dock off, desktop only on: the desktop runs, nothing else does, and the host is wanted for it
+        let only = Settings { desktop_only: true, ..Default::default() };
+        assert!(host_wanted(&only) && !dock_runs(&only));
+        assert_eq!(run_flags(&only), [true, false, false, false, false, false]);
+        // even with the cover held off: desktop only is itself the ask for our desktop
+        let held = Settings { shell_desktop_cover: false, ..only.clone() };
+        assert!(runs(&held, Part::Desktop));
+        // dock on and desktop only on: desktop only wins, the other parts stop
+        let both = Settings { dock_enabled: true, ..only };
+        assert!(host_wanted(&both) && !dock_runs(&both));
+        assert_eq!(run_flags(&both), [true, false, false, false, false, false]);
+        // and turning desktop only off brings the Dock back as its switch says
+        let back = Settings { desktop_only: false, ..both };
+        assert!(dock_runs(&back));
+        assert_eq!(run_flags(&back), [true; 6]);
     }
 
     #[test]
@@ -287,7 +258,7 @@ mod tests {
         }
         // the order of the flags is the order of the parts (the dock's Keys rely on it)
         let s = with(Part::WinKey, false);
-        assert_eq!(run_flags(&s), [true, true, false, true, true]);
+        assert_eq!(run_flags(&s), [true, true, false, true, true, true]);
     }
 
     #[test]
@@ -304,7 +275,7 @@ mod tests {
         let mut names: Vec<_> = Part::ALL.iter().map(|p| p.field()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 5);
+        assert_eq!(names.len(), 6);
     }
 
     // ---- what an old settings file becomes
@@ -314,7 +285,7 @@ mod tests {
         let s = Settings::parse_lenient_pub("theme = \"dark\"\n").unwrap();
         assert!(!s.dock_enabled);
         assert!(held_off(&s).is_empty());
-        assert_eq!(run_flags(&s), [false; 5], "nothing runs without the switch");
+        assert_eq!(run_flags(&s), [false; 6], "nothing runs without the switch");
     }
 
     #[test]
@@ -322,38 +293,39 @@ mod tests {
         // the case a save-by-key produces: an old file, the dock turned on later, no part ever written. The update must not give it a hook.
         let s = Settings::parse_migrated("dock_enabled = true\n").unwrap();
         assert!(s.dock_enabled && s.dock_one_switch);
-        assert_eq!(run_flags(&s), [false; 5]);
+        assert_eq!(run_flags(&s), [false; 6]);
         assert_eq!(held_off(&s), Part::ALL.to_vec());
-        while_turkish(|| assert!(held_off_line(&s).is_some()));
-        // the button clears it
+        // (each part's switch, M28, turns it on again)
         let mut s = s;
-        clear_overrides(&mut s);
-        assert_eq!(run_flags(&s), [true; 5]);
+        for p in Part::ALL {
+            p.set_own_value(&mut s, true);
+        }
+        assert_eq!(run_flags(&s), [true; 6]);
     }
 
     #[test]
     fn only_the_parts_the_file_does_not_name_are_held_and_a_named_true_is_kept() {
         let s = Settings::parse_migrated("dock_enabled = true\nshell_win_key = true\nshell_tray_host = true\n").unwrap();
-        assert_eq!(run_flags(&s), [false, false, true, false, true]);
+        assert_eq!(run_flags(&s), [false, false, true, false, true, false]);
     }
 
     #[test]
     fn a_file_with_the_marker_gives_the_parts_it_does_not_name_with_the_dock() {
         // the marker says a build with the one switch has read this file: an absent part is the new default
         let s = Settings::parse_migrated("dock_enabled = true\ndock_one_switch = true\n").unwrap();
-        assert_eq!(run_flags(&s), [true; 5]);
-        assert!(held_off_line(&s).is_none());
+        assert_eq!(run_flags(&s), [true; 6]);
+        assert!(held_off(&s).is_empty());
     }
 
     #[test]
     fn a_file_with_the_dock_off_gives_the_parts_when_the_user_turns_the_one_switch_on() {
         let s = Settings::parse_migrated("theme = \"dark\"\n").unwrap();
-        assert_eq!(run_flags(&s), [false; 5]);
+        assert_eq!(run_flags(&s), [false; 6]);
         // (the user turning the switch on: the file then has the dock on AND the marker, since the first save wrote it)
         let on = Settings { dock_enabled: true, ..s };
-        assert_eq!(run_flags(&on), [true; 5]);
+        assert_eq!(run_flags(&on), [true; 6]);
         let saved = toml::to_string_pretty(&on).unwrap();
-        assert_eq!(run_flags(&Settings::parse_migrated(&saved).unwrap()), [true; 5]);
+        assert_eq!(run_flags(&Settings::parse_migrated(&saved).unwrap()), [true; 6]);
     }
 
     #[test]
@@ -363,8 +335,13 @@ mod tests {
         // the process holds after it
         let baseline = toml::Table::try_from(Settings::parse_lenient_pub(text).unwrap()).unwrap();
         let mine = toml::Table::try_from(Settings::parse_migrated(text).unwrap()).unwrap();
-        // (`adaptive_offered` is another migration's own change, not part of this story)
-        let mut changed: Vec<&str> = mine.iter().filter(|(k, v)| baseline.get(k.as_str()) != Some(*v) && k.as_str() != "adaptive_offered").map(|(k, _)| k.as_str()).collect();
+        // (`adaptive_offered`, `background_offered`, `flight_offered`, `seasonal_reset_done` and `sidebar_devices_split` are other migrations' own changes, not
+        // part of this story)
+        let mut changed: Vec<&str> = mine
+            .iter()
+            .filter(|(k, v)| baseline.get(k.as_str()) != Some(*v) && !["adaptive_offered", "background_offered", "flight_offered", "seasonal_reset_done", "sidebar_devices_split"].contains(&k.as_str()))
+            .map(|(k, _)| k.as_str())
+            .collect();
         changed.sort_unstable();
         let mut expect: Vec<&str> = Part::ALL.iter().map(|p| p.field()).chain(["dock_one_switch"]).collect();
         expect.sort_unstable();
@@ -375,7 +352,7 @@ mod tests {
             file.insert(k.to_string(), mine[k].clone());
         }
         let again = Settings::parse_migrated(&toml::to_string(&file).unwrap()).unwrap();
-        assert_eq!(run_flags(&again), [false; 5]);
+        assert_eq!(run_flags(&again), [false; 6]);
         assert_eq!(held_off(&again), Part::ALL.to_vec());
     }
 
@@ -386,15 +363,15 @@ mod tests {
         assert_eq!(Part::from_field("dock_enabled"), None);
         // the list of unnamed parts is never written to the file
         let s = Settings::parse_lenient_pub("dock_enabled = true\n").unwrap();
-        assert_eq!(s.parts_unnamed_in_old_file.len(), 5);
+        assert_eq!(s.parts_unnamed_in_old_file.len(), 6);
         assert!(!toml::to_string(&s).unwrap().contains("parts_unnamed"));
     }
 
     #[test]
     fn a_file_that_names_a_part_as_true_keeps_it_and_one_that_names_it_false_holds_it_off() {
-        let s = Settings::parse_migrated("dock_enabled = true\nshell_hide_taskbar = true\nshell_win_key = false\nshell_own_switcher = false\nshell_tray_host = false\nshell_desktop_cover = false\n").unwrap();
-        assert_eq!(run_flags(&s), [false, true, false, false, false]);
-        assert_eq!(held_off(&s), [Part::Desktop, Part::WinKey, Part::Switcher, Part::TrayHost]);
+        let s = Settings::parse_migrated("dock_enabled = true\nshell_hide_taskbar = true\nshell_win_key = false\nshell_own_switcher = false\nshell_tray_host = false\nshell_desktop_cover = false\nshell_volume_keys = false\n").unwrap();
+        assert_eq!(run_flags(&s), [false, true, false, false, false, false]);
+        assert_eq!(held_off(&s), [Part::Desktop, Part::WinKey, Part::Switcher, Part::TrayHost, Part::VolumeKeys]);
     }
 
     #[test]
@@ -403,23 +380,15 @@ mod tests {
         let text = "dock_enabled = true\nshell_desktop_cover = false\nshell_win_key = false\nshell_own_switcher = false\nshell_tray_host = false\nshell_hide_taskbar = false\n";
         let s = Settings::parse_migrated(text).unwrap();
         assert!(s.dock_enabled, "the dock stays on");
-        assert_eq!(run_flags(&s), [false; 5], "no hook, no hidden taskbar, no cover, no tray host for a file that says false");
+        assert_eq!(run_flags(&s), [false; 6], "no hook, no hidden taskbar, no cover, no tray host for a file that says false");
         assert_eq!(held_off(&s), Part::ALL.to_vec());
-        while_turkish(|| {
-            let line = held_off_line(&s).expect("the page says so");
-            // (the desktop is not named: it has its own switch on the Masaüstü page, and "Hepsini aç" turns it on with the rest)
-            for p in Part::ALL.into_iter().filter(|p| *p != Part::Desktop) {
-                assert!(line.contains(p.label()), "{line} lacks {p:?}");
-            }
-            assert!(!line.contains(Part::Desktop.label()), "{line}");
-        });
     }
 
     #[test]
     fn a_wrong_value_in_the_file_holds_only_that_part_off_and_the_page_lists_it() {
         // (a part's own value that cannot be read is a false: the default of these is true, and a typo must not install a keyboard hook)
         let s = Settings::parse_migrated("dock_enabled = true\ndock_one_switch = true\nshell_win_key = \"evet\"\nshell_hide_taskbar = false\nshell_own_switcher = 3\n").unwrap();
-        assert_eq!(run_flags(&s), [true, false, false, false, true]);
+        assert_eq!(run_flags(&s), [true, false, false, false, true, true]);
         assert_eq!(held_off(&s), [Part::Taskbar, Part::WinKey, Part::Switcher]);
         // a wrong value of a setting that is not a part's own is still the default
         assert!(!Settings::parse_lenient_pub("dock_one_switch = 3\n").unwrap().dock_one_switch);
@@ -431,43 +400,7 @@ mod tests {
     fn a_wrong_dock_value_means_the_dock_is_off_and_with_it_every_part() {
         let s = Settings::parse_lenient_pub("dock_enabled = \"evet\"\nshell_win_key = true\n").unwrap();
         assert!(!s.dock_enabled);
-        assert_eq!(run_flags(&s), [false; 5]);
-    }
-
-    // ---- the page's line and its button
-
-    #[test]
-    fn the_page_lists_the_parts_held_off_only_while_the_switch_is_on_and_only_when_there_are_any() {
-        while_turkish(|| {
-            assert!(held_off_line(&on()).is_none(), "none held off");
-            let held = Settings { dock_enabled: true, shell_win_key: false, shell_own_switcher: false, ..Default::default() };
-            let line = held_off_line(&held).unwrap();
-            assert!(line.contains("Windows tuşu") && line.contains("Alt+Tab"), "{line}");
-            assert!(!line.contains("masaüstü") && !line.contains("tepsi") && !line.contains("görev çubuğunu"), "only the held ones: {line}");
-            let off = Settings { dock_enabled: false, ..held };
-            assert!(held_off_line(&off).is_none(), "the switch is off: the line is for the moment it is turned on");
-        });
-    }
-
-    #[test]
-    fn the_button_clears_every_override_and_touches_nothing_else() {
-        let mut s = Settings { dock_enabled: true, shell_win_key: false, shell_hide_taskbar: false, shell_tray_host: false, dock_reserve: false, show_hidden: true, ..Default::default() };
-        let before = serde_json::to_value(&s).unwrap();
-        clear_overrides(&mut s);
-        assert!(held_off(&s).is_empty());
-        assert_eq!(run_flags(&s), [true; 5]);
-        let after = serde_json::to_value(&s).unwrap();
-        let changed: Vec<_> = after.as_object().unwrap().iter().filter(|(k, v)| before.get(k.as_str()) != Some(*v)).map(|(k, _)| k.as_str().to_string()).collect();
-        let mut expect = vec!["shell_win_key", "shell_hide_taskbar", "shell_tray_host"];
-        expect.sort_unstable();
-        let mut changed = changed;
-        changed.sort_unstable();
-        assert_eq!(changed, expect, "the button clears the three overrides that were set and nothing else");
-        assert!(s.dock_enabled && !s.dock_reserve && s.show_hidden);
-        // and it does not turn the dock on
-        let mut off = Settings { dock_enabled: false, shell_win_key: false, ..Default::default() };
-        clear_overrides(&mut off);
-        assert!(!off.dock_enabled);
+        assert_eq!(run_flags(&s), [false; 6]);
     }
 
     // ---- the texts
@@ -498,7 +431,7 @@ mod tests {
     fn every_text_has_its_english_pair() {
         while_turkish(|| {
             let en: std::collections::HashSet<&str> = crate::i18n_en::EN.iter().map(|(k, _)| *k).collect();
-            for text in [switch_title(), switch_description(), keyboard_warning(), taskbar_warning(), desktop_comes_with_the_dock(), clear_button()] {
+            for text in [switch_title(), switch_description(), keyboard_warning(), taskbar_warning(), desktop_comes_with_the_dock()] {
                 assert!(en.contains(text), "no English for {text}");
             }
             for p in Part::ALL {
@@ -513,7 +446,6 @@ mod tests {
                 }
             }
             assert!(en.contains("Diğer parçalar çalışmaya devam ediyor."));
-            assert!(en.contains("Ayar dosyası şunları kapalı tutuyor, bu yüzden çalışmıyor:"));
         });
     }
 

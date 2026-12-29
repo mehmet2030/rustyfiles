@@ -126,6 +126,13 @@ extension AppSettings {
         set { store(newValue, "alternatingRows") }
     }
 
+    /// Settings › Appearance › Extend stripes to empty space: keeps alternating row stripes going
+    /// below the last item in Details, Columns and List views (issue 3600).
+    static var extendAlternatingRows: Bool {
+        get { flag("extendAlternatingRows", false) }
+        set { store(newValue, "extendAlternatingRows") }
+    }
+
     static var showCommandBar: Bool {
         get { flag("showCommandBar", true) }
         set { store(newValue, "showCommandBar") }
@@ -134,6 +141,12 @@ extension AppSettings {
     static var showStatusBar: Bool {
         get { flag("showStatusBar", true) }
         set { store(newValue, "showStatusBar") }
+    }
+
+    /// The free space of the folder's volume in the status bar, as Finder's shows it (issue 6074).
+    static var statusBarSpace: Bool {
+        get { flag("statusBarSpace", false) }
+        set { store(newValue, "statusBarSpace") }
     }
 
     /// The preview pane at the right of the list or under it.
@@ -166,16 +179,50 @@ extension AppSettings {
         }
     }
 
+    // Match the original sidebar order, independent of the old settings toggle order.
+    static let defaultSidebarSectionOrder: [SidebarSection] = [.libraries, .pinned, .cloud, .drives, .tree, .tags]
+
+    static func normalizedSidebarSectionOrder(_ saved: [String]) -> [SidebarSection] {
+        var seen = Set<SidebarSection>()
+        return (saved.compactMap(SidebarSection.init(rawValue:)) + defaultSidebarSectionOrder)
+            .filter { seen.insert($0).inserted }
+    }
+
+    static var sidebarSectionOrder: [SidebarSection] {
+        get { normalizedSidebarSectionOrder(d.stringArray(forKey: "sidebarSectionOrder") ?? []) }
+        set { store(newValue == defaultSidebarSectionOrder ? nil : newValue.map(\.rawValue), "sidebarSectionOrder") }
+    }
+
     /// The folder tree is off unless asked for, as on Windows.
     static func showsSection(_ s: SidebarSection) -> Bool {
         if s == .tree { return d.bool(forKey: "sidebarTree") }
         return !(d.stringArray(forKey: "sidebarHidden") ?? []).contains(s.rawValue)
     }
 
+    /// Section disclosure is sidebar state, saved across launches (issue 1050).
+    private static var foldedSidebarSections: Set<String> {
+        Set(d.stringArray(forKey: "sidebarFolded") ?? [])
+    }
+
+    static func isSidebarSectionFolded(_ section: SidebarSection) -> Bool {
+        foldedSidebarSections.contains(section.rawValue)
+    }
+
+    static func toggleSidebarSection(_ section: SidebarSection) {
+        var folded = foldedSidebarSections
+        if folded.remove(section.rawValue) == nil { folded.insert(section.rawValue) }
+        store(folded.isEmpty ? nil : folded.sorted(), "sidebarFolded")
+    }
+
     /// The tree opens down to the folder shown.
     static var treeFollows: Bool {
         get { d.object(forKey: "treeFollows") == nil ? true : d.bool(forKey: "treeFollows") }
         set { store(newValue, "treeFollows") }
+    }
+
+    static var treeFollowsPins: Bool {
+        get { flag("treeFollowsPins", false) }
+        set { store(newValue, "treeFollowsPins") }
     }
 
     /// Places hidden one by one from the sidebar ("Hide this place"): their paths.
@@ -219,7 +266,11 @@ extension AppSettings {
     /// The command bar's buttons (settings_view.rs "Toolbar buttons"); the optional ones are
     /// off unless asked for.
     enum ToolbarButton: String, CaseIterable {
-        case new, newFolder, cut, copy, paste, rename, share, delete, properties, terminal, hidden, refresh
+        case new, newFolder, cut, copy, paste, rename, share
+        /// Sending the selection in one click, as Finder's AirDrop button does: Ferry's devices
+        /// nearby, or the system's AirDrop window for Apple devices.
+        case ferry, airdrop
+        case delete, properties, terminal, hidden, refresh
         case undo, redo, selectAll, selectNone, invertSelection, extensions, dualPane, shelf
         case filter, sort, view, preview
 
@@ -249,11 +300,13 @@ extension AppSettings {
             case .sort: String(localized: "Sort")
             case .view: String(localized: "View")
             case .preview: String(localized: "Preview pane")
+            case .ferry: String(localized: "Send with Ferry")
+            case .airdrop: "AirDrop"
             }
         }
 
         var optional: Bool {
-            [.newFolder, .terminal, .hidden, .refresh, .undo, .redo, .selectAll, .selectNone, .invertSelection, .extensions, .dualPane, .shelf]
+            [.newFolder, .terminal, .hidden, .refresh, .undo, .redo, .selectAll, .selectNone, .invertSelection, .extensions, .dualPane, .shelf, .ferry, .airdrop]
                 .contains(self)
         }
     }
@@ -310,6 +363,11 @@ extension SettingsContent {
                 icon: "rows-2",
                 control: .toggle(get: { AppSettings.alternatingRows }, set: { AppSettings.alternatingRows = $0 })),
             .card(
+                title: String(localized: "Extend stripes to empty space"),
+                detail: String(localized: "Fills the empty area below the last item in Details, Columns and List views when alternating row colors are on."),
+                icon: "rows-2",
+                control: .toggle(get: { AppSettings.extendAlternatingRows }, set: { AppSettings.extendAlternatingRows = $0 })),
+            .card(
                 title: String(localized: "Interface scale"),
                 detail: String(localized: "Everything in the window bigger or smaller: for a display set to a higher resolution than usual."),
                 icon: "zoom-in",
@@ -358,6 +416,10 @@ extension SettingsContent {
                 title: String(localized: "Show the status bar"), detail: nil, icon: "panel-bottom",
                 control: .toggle(get: { AppSettings.showStatusBar }, set: { AppSettings.showStatusBar = $0 })),
             .card(
+                title: String(localized: "Free space in the status bar"),
+                detail: String(localized: "How much room is left on the disk or network share the folder is on"), icon: "hard-drive",
+                control: .toggle(get: { AppSettings.statusBarSpace }, set: { AppSettings.statusBarSpace = $0 })),
+            .card(
                 title: String(localized: "Preview pane position"), detail: nil, icon: "panel-right",
                 control: .choice(
                     options: [("right", String(localized: "At the right")), ("bottom", String(localized: "At the bottom"))],
@@ -382,10 +444,7 @@ extension SettingsContent {
                 (String(localized: "Remove"), { i in var l = QuickCommands.all; if l.indices.contains(i) { l.remove(at: i); QuickCommands.all = l } }),
             ],
             buttons: [(String(localized: "Add command…"), { QuickCommands.edit(nil) })]))
-        rows.append(.section(String(localized: "Sidebar sections")))
-        rows += AppSettings.SidebarSection.allCases.filter { $0 != .tags || TagsSupport.ready }.map { s in
-            .card(title: s.title, detail: nil, icon: nil, control: .toggle(get: { AppSettings.showsSection(s) }, set: { AppSettings.setShowsSection(s, $0) }))
-        }
+        rows.append(.sidebarSectionOrder)
         rows.append(.card(
             title: String(localized: "Compact sidebar"), detail: String(localized: "The sidebar's rows get thinner; more places show without scrolling"), icon: nil,
             control: .toggle(get: { AppSettings.compactSidebar }, set: { AppSettings.compactSidebar = $0 })))
@@ -411,6 +470,9 @@ extension SettingsContent {
             rows.append(.card(
                 title: String(localized: "Follow the open folder"), detail: String(localized: "The folder tree opens down to the folder shown."), icon: nil,
                 control: .toggle(get: { AppSettings.treeFollows }, set: { AppSettings.treeFollows = $0 })))
+            rows.append(.card(
+                title: String(localized: "Show pinned folders in the tree"), detail: String(localized: "When following the open folder, highlight its tree row and scroll it into view even if it is pinned."), icon: nil,
+                control: .toggle(get: { AppSettings.treeFollowsPins }, set: { AppSettings.treeFollowsPins = $0 })))
         }
         rows.append(.section(String(localized: "Home sections")))
         rows += AppSettings.HomeSection.allCases.filter { $0 != .tags || TagsSupport.ready }.map { s in

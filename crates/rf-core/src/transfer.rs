@@ -232,6 +232,9 @@ pub struct OpStats {
     history: SpeedHistory,
     /// The meter counts bytes (otherwise the engine's units: a percentage only).
     on_bytes: Option<bool>,
+    /// The speed the engine itself reports in bytes a second. A download knows its own speed.
+    /// None when the engine reports none and the card works the speed out from the counter.
+    reported_speed: Option<f64>,
 }
 
 impl OpStats {
@@ -244,6 +247,9 @@ impl OpStats {
             self.meter = SpeedMeter { paused: self.meter.paused, ..Default::default() };
         }
         self.on_bytes = Some(use_bytes);
+        if !use_bytes {
+            self.reported_speed = None;
+        }
         let done = if use_bytes { bytes.0 } else { u64::from(units.0) };
         self.meter.push(t, done);
         if use_bytes {
@@ -256,7 +262,14 @@ impl OpStats {
     }
 
     pub fn resume(&mut self, t: f64) {
+        self.reported_speed = None;
         self.meter.resume(t);
+    }
+
+    /// The speed the engine itself reports in bytes a second. The card shows it and counts the
+    /// time left from it so the card agrees with the place that reports it (issue 5687).
+    pub fn report_speed(&mut self, speed: Option<f64>) {
+        self.reported_speed = speed.filter(|v| v.is_finite() && *v >= 0.0);
     }
 
     /// The speed (only for bytes) and the time left, from the average at `now`.
@@ -267,7 +280,12 @@ impl OpStats {
         // no total (git, network) = no time left
         let known = if use_bytes { bytes.1 > 0 } else { units.1 > 0 };
         // the speed shown is the run's average (calm to read); the time left follows the last seconds, so it bends when the speed
-        // really changes (a USB stick whose cache filled up)
+        // really changes (a USB stick whose cache filled up). An engine that reports its own speed
+        // is shown as it reports it and the time left counts from that same speed so the card
+        // agrees with the page that shows the reported speed (issue 5687).
+        if use_bytes && let Some(reported) = self.reported_speed.filter(|_| !self.meter.is_paused()) {
+            return Pace { speed: Some(reported), eta_secs: if known { eta_secs(remaining, Some(reported)) } else { None } };
+        }
         let speed = if use_bytes { self.meter.average(now).or(rate) } else { None };
         Pace { speed, eta_secs: if known { eta_secs(remaining, rate) } else { None } }
     }
@@ -373,6 +391,8 @@ pub struct BarContents {
     pub items: bool,
     /// "3 öğe seçili · 12,3 MB".
     pub selected: bool,
+    /// Total duration of selected media files (" · Total duration 1:24:15") beside the selection summary.
+    pub duration: bool,
     /// "Yükleniyor…" or a property being read.
     pub busy: bool,
     /// The git controls (changes, sync, branch).
@@ -390,7 +410,15 @@ const BAR_FRAME_W: f32 = 48.0;
 /// the sidebar is not part of it).
 pub fn strip_room(bar_w: f32, c: BarContents) -> f32 {
     let mut used = BAR_FRAME_W;
-    for (on, w) in [(c.items, 80.0), (c.selected, 170.0), (c.busy, 90.0), (c.git, 250.0), (c.ide, 64.0), (c.update, 140.0)] {
+    for (on, w) in [
+        (c.items, 80.0),
+        (c.selected, 170.0),
+        (c.duration, 160.0),
+        (c.busy, 90.0),
+        (c.git, 250.0),
+        (c.ide, 64.0),
+        (c.update, 140.0),
+    ] {
         if on {
             used += w + GAP_W;
         }
@@ -760,6 +788,31 @@ mod tests {
         let eta = pace.eta_secs.unwrap();
         assert!((eta - 5.0).abs() < 0.5, "{eta}");
         assert_eq!(s.bars(t).len(), 3, "five seconds = three bars of two");
+    }
+
+    #[test]
+    fn a_reported_speed_is_the_speed_and_time_left_on_the_card() {
+        // issue 5687: the run averaged about 5 MB/s after a slow start while the download itself
+        // reported 12 MB/s. The card shows the reported speed and counts the time left from it.
+        let mut s = OpStats::default();
+        let total = 28_300_000_000u64;
+        let mut t = 0.0;
+        while t < 10.0 {
+            t += 0.5;
+            let done = (t * 5_000_000.0) as u64;
+            s.update(t, (0, 1), (done, total));
+        }
+        let done = (t * 5_000_000.0) as u64;
+        s.report_speed(Some(12_000_000.0));
+        let pace = s.pace(t, (0, 1), (done, total));
+        assert_eq!(pace.speed, Some(12_000_000.0));
+        let eta = pace.eta_secs.unwrap();
+        assert!((eta - (total - done) as f64 / 12_000_000.0).abs() < 0.01, "{eta}");
+        // a pause hides it and carrying on does not bring the old reported speed back
+        s.pause();
+        assert_eq!(s.pace(t + 1.0, (0, 1), (done, total)), Pace::default());
+        s.resume(t + 2.0);
+        assert_ne!(s.pace(t + 2.0, (0, 1), (done, total)).speed, Some(12_000_000.0));
     }
 
     #[test]
@@ -1192,6 +1245,15 @@ mod tests {
         let a = strip_room(900.0, BarContents { items: true, ..empty });
         let b = strip_room(900.0, BarContents { items: true, git: true, ..empty });
         assert!(b < a);
+    }
+
+    #[test]
+    fn strip_room_accounts_for_selected_media_duration() {
+        let empty = BarContents::default();
+        let without = strip_room(1000.0, BarContents { items: true, selected: true, ..empty });
+        let with_duration = strip_room(1000.0, BarContents { items: true, selected: true, duration: true, ..empty });
+        assert!(with_duration < without);
+        assert_eq!(without - with_duration, 160.0 + GAP_W);
     }
 
     // ---- the picture of the arc ----

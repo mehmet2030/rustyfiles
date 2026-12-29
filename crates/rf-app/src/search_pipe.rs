@@ -25,8 +25,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const REQUEST: &str = "\u{1}qs-files";
 const REPLY: &str = "\u{1}qs-files-reply";
 
-/// A longest path worth sending: the whole message must stay well below the pipe reader's 64 KB.
+/// Skip very long paths individually so shorter hits can still be sent.
 const MAX_PATH_CHARS: usize = 4_000;
+/// The pipe reader accepts 64 KiB and the writer adds a newline.
+const MAX_REPLY_BYTES: usize = 64 * 1024 - 1;
 
 /// "Find files for this query."
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +95,7 @@ fn unescape(s: &str) -> Option<String> {
     Some(out)
 }
 
+#[cfg(any(windows, test))]
 pub fn encode_request(r: &Request) -> String {
     format!("{REQUEST}\t{}\t{}", r.id, escape(&r.query))
 }
@@ -114,19 +117,33 @@ pub fn encode_reply(r: &Reply) -> String {
         Index::Building => "building",
         Index::Off => "off",
     };
-    let hits: Vec<&Hit> = r.hits.iter().filter(|h| h.path.to_string_lossy().chars().count() <= MAX_PATH_CHARS).collect();
-    let mut s = format!("{REPLY}\t{}\t{state}\t{}", r.id, hits.len());
-    for h in hits {
-        s.push_str(&format!("\t{}\t{}\t{}", h.score, if h.dir { 'd' } else { 'f' }, escape(&h.path.to_string_lossy())));
+    let header = format!("{REPLY}\t{}\t{state}\t", r.id);
+    let budget = MAX_REPLY_BYTES - header.len() - r.hits.len().to_string().len();
+    let mut hits = String::new();
+    let mut count = 0;
+    for h in &r.hits {
+        let path = h.path.to_string_lossy();
+        if path.chars().count() > MAX_PATH_CHARS {
+            continue;
+        }
+        let entry = format!("\t{}\t{}\t{}", h.score, if h.dir { 'd' } else { 'f' }, escape(&path));
+        if hits.len() + entry.len() > budget {
+            // Keep the highest-ranked hits that fit in one reply.
+            break;
+        }
+        hits.push_str(&entry);
+        count += 1;
     }
-    s
+    format!("{header}{count}{hits}")
 }
 
 /// Whether a message on the dock's pipe is a reply.
+#[cfg(any(windows, test))]
 pub fn is_reply(msg: &str) -> bool {
     msg.strip_prefix(REPLY).is_some_and(|rest| rest.starts_with('\t'))
 }
 
+#[cfg(any(windows, test))]
 pub fn decode_reply(msg: &str) -> Option<Reply> {
     let rest = msg.strip_prefix(REPLY)?.strip_prefix('\t')?;
     let mut f = rest.split('\t');
@@ -157,6 +174,7 @@ pub fn decode_reply(msg: &str) -> Option<Reply> {
 
 /// The id of the next request: increasing within a dock process, and larger than any a previous dock process used (it starts from the
 /// clock), so the main app can tell a newer request from an older one by comparing.
+#[cfg(any(windows, test))]
 pub fn next_id() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
@@ -177,12 +195,14 @@ pub fn app_name() -> String {
 
 /// Asks the running main rustyfiles for files. False when none answers on its pipe (there is no main app, or one too old to know
 /// this: the caller says so in the list instead). Blocks for a pipe write at most: a worker thread.
+#[cfg(any(windows, test))]
 pub fn ask(r: &Request) -> bool {
     rf_win::single_instance::send_to(&app_name(), &encode_request(r))
 }
 
 /// Whether a main app is running (its pipe answers). Sends a request with an empty query, which the main app swallows without
 /// searching or answering.
+#[cfg(windows)]
 pub fn main_is_running() -> bool {
     ask(&Request { id: 0, query: String::new() })
 }
@@ -198,6 +218,7 @@ pub const START_MSG: &str = "\u{1}no-window";
 pub const QUIT_MSG: &str = "\u{1}quit";
 
 /// Tells the running main rustyfiles to quit. False when none answers (there is no main app).
+#[cfg(windows)]
 pub fn ask_quit() -> bool {
     rf_win::single_instance::send_to(&app_name(), QUIT_MSG)
 }
@@ -251,13 +272,19 @@ pub fn idle_verdict(has_window: bool, idle_ms: u64) -> Idle {
 /// For `rustyfiles.exe --no-window`: no window, no tray icon and so no way for the user to close it, so it ends by itself after
 /// ten minutes without a request for files (the dock starts it again when the user chooses that row). Stops watching as soon as a
 /// window opens in the process.
-pub fn watch_idle(cx: &mut gpui_kit::App) {
+pub fn watch_idle(cx: &mut gpui::App) {
     touch();
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(IDLE_CHECK).await;
             let idle = now_ms().saturating_sub(LAST_ACTIVITY.load(Ordering::Relaxed));
-            let verdict = cx.update(|cx| idle_verdict(crate::workspace::any_main_window(cx), idle));
+            let verdict = cx.update(|cx| {
+                #[cfg(target_os = "linux")]
+                let has_window = crate::workspace::any_main_window(cx) || crate::properties_view::window_open(cx);
+                #[cfg(not(target_os = "linux"))]
+                let has_window = crate::workspace::any_main_window(cx);
+                idle_verdict(has_window, idle)
+            });
             match verdict {
                 Idle::Waiting => {}
                 Idle::Windowed => break,
@@ -400,6 +427,24 @@ mod tests {
         // seven full-size hits stay far below the 64 KB the pipe reader takes
         let seven = Reply { id: 1, index: Index::Ready, hits: (0..7).map(|i| Hit { score: i, dir: false, path: format!("C:\\{}", "ç".repeat(MAX_PATH_CHARS - 10)).into() }).collect() };
         assert!(encode_reply(&seven).len() < 64 * 1024);
+    }
+
+    #[test]
+    fn a_full_reply_keeps_the_ranked_hits_that_fit_the_pipe() {
+        let mut reply = Reply {
+            id: u64::MAX,
+            index: Index::Building,
+            hits: (0..60).rev().map(|score| Hit { score, dir: false, path: format!("C:\\files\\item-{score}").into() }).collect(),
+        };
+        assert_eq!(decode_reply(&encode_reply(&reply)), Some(reply.clone()));
+
+        let long_parent = "資料\\".repeat(1_000);
+        for hit in &mut reply.hits {
+            hit.path = format!("C:\\{long_parent}item-{}", hit.score).into();
+        }
+        let encoded = encode_reply(&reply);
+        assert!(encoded.len() < 64 * 1024, "Dock reply exceeded the pipe limit");
+        assert_eq!(decode_reply(&encoded).unwrap().hits, reply.hits[..8]);
     }
 
     #[test]

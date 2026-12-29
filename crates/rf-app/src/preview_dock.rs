@@ -123,13 +123,14 @@ impl Workspace {
         self.preview_dock.sync_height(saved);
     }
 
-    /// Whether the pane has room in its place. At the right this is the rule the window always had (the list keeps its width).
+    /// Whether the pane has room in its place. At the right the list keeps its minimum width and the pane may be clamped below its saved width (issue 4479).
     /// `viewport_h` is read only for the bottom position (0 is fine for the right).
     pub(super) fn preview_room(&self, bottom: bool, stacked: bool, side_w: f32, viewport_h: f32) -> bool {
         if bottom {
             pp::bottom_fits(self.viewport_w - side_w - card_side(), self.preview_dock.area_h(viewport_h), stacked)
         } else {
-            pp::right_fits(self.viewport_w, side_w, self.preview_w)
+            // A width saved in a wider window must not hide the pane for good (issue 4479). The pane is shown at a clamped width.
+            pp::right_fits(self.viewport_w, side_w, self.preview_w.min(PREVIEW_MIN))
         }
     }
 
@@ -150,13 +151,16 @@ impl Workspace {
         let area_w = self.viewport_w - side_w - card_side();
         let h = pp::bottom_layout(area_w, self.preview_dock.area_h(viewport_h), self.preview_dock.height, stacked).pane_h?;
         // (not while a name is edited: see Workspace::render's side pane, issue 653)
-        let renaming = self.active_tab().read(cx).renaming.is_some();
-        let target = self.active_tab().read(cx).preview_target();
+        let bars = self.bars_pane(cx);
+        let renaming = bars.read(cx).renaming.is_some();
+        let target = self.pane_target(cx);
+        let pair = self.preview_pair(cx);
         self.preview_dock.told_wide = true;
         self.preview.update(cx, |pv, cx| {
             if !renaming {
-                pv.set_target(target, cx);
+                pv.set_browsing_target(target, &bars, cx);
             }
+            pv.set_pair(pair, cx);
             // (the top border takes one pixel of the frame)
             pv.set_wide(Some((area_w, h - 1.)), cx);
         });
@@ -168,7 +172,9 @@ impl Workspace {
                 .relative()
                 .border_t_1()
                 .border_color(p.divider)
-                .child(self.preview.clone())
+                .child(self.pane_content(p, cx))
+                .on_key_down(cx.listener(Self::preview_key))
+                .capture_any_mouse_down(cx.listener(Self::bars_pressed))
                 .child(top_resize_handle("preview-resize-h", ResizePreviewBottom))
                 .into_any_element(),
         )
@@ -221,7 +227,7 @@ impl Workspace {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             cx.update(|cx| {
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
-                std::thread::spawn(move || snapshot.save());
+                snapshot.save_in_background(|_| {});
             });
         }));
         cx.notify();

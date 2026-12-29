@@ -55,6 +55,24 @@ pub fn set_two_rows(on: bool) -> bool {
     TWO_ROWS.swap(on, std::sync::atomic::Ordering::Relaxed) != on
 }
 
+/// Whether the overflow chevron (`^`) stands to the left of the pinned tray icons instead of to the right (issue 6354). Off by default.
+static CHEVRON_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the overflow chevron position (left of icons vs right of icons). True when that changed something.
+pub fn set_chevron_left(on: bool) -> bool {
+    CHEVRON_LEFT.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+}
+
+/// Whether the overflow chevron currently stands to the left of the pinned tray icons.
+pub fn chevron_left() -> bool {
+    CHEVRON_LEFT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where the icon cells start in the strip block (logical px from its left) when `chevron` is shown and `left` is set.
+pub const fn cells_x_for(chevron: bool, left: bool) -> f32 {
+    if chevron && left { CHEVRON_W } else { 0.0 }
+}
+
 /// How many rows the strip has now (1 or 2).
 pub fn rows() -> usize {
     if TWO_ROWS.load(std::sync::atomic::Ordering::Relaxed) { 2 } else { 1 }
@@ -93,12 +111,49 @@ pub fn cell_box(j: usize) -> [f32; 4] {
     cell_box_for(j, rows(), cell_w())
 }
 
+/// Cell `j`'s box in the strip block when `chevron` may stand to the left of the icons (issue 6354).
+pub fn cell_box_with_chevron(j: usize, chevron: bool) -> [f32; 4] {
+    let mut b = cell_box(j);
+    b[0] += cells_x_for(chevron, chevron_left());
+    b
+}
+/// The cell's click target spans the island's cross-axis padding. Adjacent
+/// rows divide that space at their midpoint.
+pub fn hit_cell_box_for(j: usize, rows: usize, cell_w: f32) -> [f32; 4] {
+    let r = rows.max(1);
+    let h = super::layout::SIDE_HEIGHT / r as f32;
+    [(j / r) as f32 * cell_w, (j % r) as f32 * h, cell_w, h]
+}
+
+/// Cell `j`'s click target now.
+pub fn hit_cell_box(j: usize) -> [f32; 4] {
+    hit_cell_box_for(j, rows(), cell_w())
+}
+
+/// Cell `j`'s click target when `chevron` may stand to the left of the icons (issue 6354).
+pub fn hit_cell_box_with_chevron(j: usize, chevron: bool) -> [f32; 4] {
+    let mut b = hit_cell_box(j);
+    b[0] += cells_x_for(chevron, chevron_left());
+    b
+}
+
+/// Where the chevron stands in the block (logical px from its left) for `visible` cells and `left` position.
+pub fn chevron_x_for(visible: usize, left: bool) -> f32 {
+    if left { 0.0 } else { cols_for(visible, rows()) as f32 * cell_w() }
+}
+
 /// Where the chevron stands in the block (logical px from its left) after `visible` cells.
 pub fn chevron_x(visible: usize) -> f32 {
-    cols_for(visible, rows()) as f32 * cell_w()
+    chevron_x_for(visible, chevron_left())
 }
 /// The chevron's cell.
 pub const CHEVRON_W: f32 = 24.0;
+
+/// The chevron's click target spans the island's cross-axis padding.
+pub fn hit_chevron_box(visible: usize) -> [f32; 4] {
+    [chevron_x(visible), 0.0, CHEVRON_W, super::layout::SIDE_HEIGHT]
+}
+
 /// The most room the strip block (cells and chevron) may take, logical px.
 pub const MAX_STRIP_W: f32 = 240.0;
 /// The island's padding before its first item (the same number as `rf-app`'s `plan::SIDE_PAD`; a test there keeps them equal).
@@ -113,8 +168,17 @@ pub fn strip_limit(work_width: f32) -> f32 {
     MAX_STRIP_W.min(work_width * 0.25).max(CHEVRON_W)
 }
 
-/// How many cells fit a block at most `limit` logical px wide (the chevron takes its cell first).
+/// The limit that caps nothing: every icon of the strip stands in it (the "Show all tray icons" switch, `TrayState::all_icons`). The
+/// strip then grows to the left as far as its icons need and the island's width follows. The chevron goes with it when nothing waits in
+/// the overflow panel (see `layout`).
+pub const UNCAPPED: f32 = f32::INFINITY;
+
+/// How many cells fit a block at most `limit` logical px wide (the chevron takes its cell first). An [`UNCAPPED`] limit holds every
+/// cell there is.
 pub fn capacity(limit: f32) -> usize {
+    if limit.is_infinite() {
+        return usize::MAX;
+    }
     ((limit - CHEVRON_W) / cell_w()).floor().max(0.0) as usize * rows()
 }
 
@@ -125,10 +189,9 @@ pub struct Layout {
     pub visible: Vec<usize>,
     /// Present icons in the overflow panel: the ones the user hid and the ones that did not fit, in the user's order.
     pub overflow: Vec<usize>,
-    /// There is a chevron whenever there is any icon at all. It is where the icons the user has not placed wait (the usual case now:
-    /// every new icon starts there), and when the user has put every icon on the strip it stays, as the place to drop an icon to hide
-    /// it again; the empty panel then says so. (A chevron only while the panel holds something would leave an icon on the strip with no
-    /// way back.)
+    /// There is a chevron while the overflow panel holds something: an icon that did not fit the strip's room, or one the user hid. With
+    /// every icon on the strip there is no chevron: nothing waits behind it. (An icon on the strip is hidden by dropping
+    /// it on the chevron, so the panel always has a place to open when it holds anything.)
     pub chevron: bool,
 }
 
@@ -138,41 +201,87 @@ impl Layout {
         cols_for(self.visible.len(), rows()) as f32 * cell_w() + if self.chevron { CHEVRON_W } else { 0.0 }
     }
 
-    /// What the strip adds to the right island's width: the block and the separator after it. Nothing without icons.
+    /// What the strip adds to the right island's width: the block and the separator after it. Nothing without a strip (no icons and no
+    /// chevron).
     pub fn extra_width(&self) -> f32 {
-        if self.chevron { self.block_width() + 2.0 * SEP_GAP + SEP_W } else { 0.0 }
+        if self.chevron || !self.visible.is_empty() { self.block_width() + 2.0 * SEP_GAP + SEP_W } else { 0.0 }
     }
 }
 
 /// The strip for the present icons `all` (indexes, in the user's order), of which `hidden[i]` were hidden by the user, in a block at most
-/// `limit` logical px wide. The icons that do not fit are the LAST of the strip.
+/// `limit` logical px wide. The icons that do not fit are the LAST of the strip. The chevron stands when the overflow panel holds
+/// something: an icon that did not fit, or one the user hid. An [`UNCAPPED`] limit is the all icons switch: every present icon stands
+/// in the strip even one that was never placed there and nothing waits in the panel so there is no chevron.
 pub fn layout(all: &[usize], hidden: &[bool], limit: f32) -> Layout {
     if all.is_empty() {
         return Layout::default();
     }
     let is_hidden = |i: usize| hidden.get(i).copied().unwrap_or(false);
     let cap = capacity(limit);
-    let visible: Vec<usize> = all.iter().copied().filter(|&i| !is_hidden(i)).take(cap).collect();
-    let overflow: Vec<usize> = all.iter().copied().filter(|&i| is_hidden(i) || !visible.contains(&i)).collect();
-    Layout { visible, overflow, chevron: true }
+    let show_all = limit.is_infinite();
+    let visible: Vec<usize> = all.iter().copied().filter(|&i| show_all || !is_hidden(i)).take(cap).collect();
+    let overflow: Vec<usize> = if show_all {
+        Vec::new()
+    } else {
+        all.iter().copied().filter(|&i| is_hidden(i) || !visible.contains(&i)).collect()
+    };
+    let chevron = !overflow.is_empty();
+    Layout { visible, overflow, chevron }
 }
 
 // ---------------------------------------------------------------- where things are on the screen
 
 /// Cell `j` of the strip, device px, screen coordinates, in an island whose visible glass is `glass`: centred in the glass's height.
-pub fn cell_rect(glass: Rect, scale: f32, j: usize) -> Rect {
+pub fn cell_rect_for(glass: Rect, scale: f32, j: usize, chevron: bool, left: bool) -> Rect {
     // (each cell rounded on its own and added up, as the strip always was)
     let r = rows();
     let (w, h) = (px(cell_w(), scale), px(cell_height_for(r), scale));
     let block_top = glass.top + (glass.height() - r as i32 * h) / 2;
-    Rect::from_xywh(glass.left + px(SIDE_PAD, scale) + (j / r) as i32 * w, block_top + (j % r) as i32 * h, w, h)
+    let lead = if chevron && left { px(CHEVRON_W, scale) } else { 0 };
+    Rect::from_xywh(glass.left + px(SIDE_PAD, scale) + lead + (j / r) as i32 * w, block_top + (j % r) as i32 * h, w, h)
+}
+
+/// Cell `j` of the strip, device px, screen coordinates (assuming chevron on the right).
+pub fn cell_rect(glass: Rect, scale: f32, j: usize) -> Rect {
+    cell_rect_for(glass, scale, j, false, false)
+}
+
+/// Cell `j`'s click target in device pixels.
+pub fn hit_cell_rect_for(glass: Rect, scale: f32, j: usize, chevron: bool, left: bool) -> Rect {
+    let [mut x, y, w, h] = hit_cell_box(j);
+    x += cells_x_for(chevron, left);
+    let top = glass.top + (glass.height() - px(super::layout::SIDE_HEIGHT, scale)) / 2;
+    Rect::from_xywh(glass.left + px(SIDE_PAD, scale) + px(x, scale), top + px(y, scale), px(x + w, scale) - px(x, scale), px(y + h, scale) - px(y, scale))
+}
+
+/// Cell `j`'s click target in device pixels (assuming chevron on the right).
+pub fn hit_cell_rect(glass: Rect, scale: f32, j: usize) -> Rect {
+    hit_cell_rect_for(glass, scale, j, false, false)
+}
+
+/// The chevron's cell for `visible` cells and `left` position: one ordinary cell high, centred in the island.
+pub fn chevron_rect_for(glass: Rect, scale: f32, visible: usize, left: bool) -> Rect {
+    let h = px(CELL, scale);
+    let offset = if left { 0 } else { cols_for(visible, rows()) as i32 * px(cell_w(), scale) };
+    let x = glass.left + px(SIDE_PAD, scale) + offset;
+    Rect::from_xywh(x, glass.top + (glass.height() - h) / 2, px(CHEVRON_W, scale), h)
 }
 
 /// The chevron's cell when `visible` cells stand before it: one ordinary cell high, centred in the island.
 pub fn chevron_rect(glass: Rect, scale: f32, visible: usize) -> Rect {
-    let h = px(CELL, scale);
-    let left = glass.left + px(SIDE_PAD, scale) + cols_for(visible, rows()) as i32 * px(cell_w(), scale);
-    Rect::from_xywh(left, glass.top + (glass.height() - h) / 2, px(CHEVRON_W, scale), h)
+    chevron_rect_for(glass, scale, visible, chevron_left())
+}
+
+/// The chevron's click target in device pixels.
+pub fn hit_chevron_rect_for(glass: Rect, scale: f32, visible: usize, left: bool) -> Rect {
+    let [x, y, w, h] = [chevron_x_for(visible, left), 0.0, CHEVRON_W, super::layout::SIDE_HEIGHT];
+    let top = glass.top + (glass.height() - px(super::layout::SIDE_HEIGHT, scale)) / 2;
+    Rect::from_xywh(glass.left + px(SIDE_PAD, scale) + px(x, scale), top + px(y, scale), px(x + w, scale) - px(x, scale), px(y + h, scale) - px(y, scale))
+}
+
+/// The chevron's click target in device pixels.
+pub fn hit_chevron_rect(glass: Rect, scale: f32, visible: usize) -> Rect {
+    hit_chevron_rect_for(glass, scale, visible, chevron_left())
 }
 
 /// Where a dragged icon would land.
@@ -182,8 +291,14 @@ pub enum DropTarget {
     Strip(usize),
     /// On the chevron: into the overflow.
     Chevron,
+    /// Elsewhere on the right island's glass (the separator, the status symbols, the clock). Windows 11 takes an icon from its overflow
+    /// anywhere on the tray area, and the strip is often only a cell or two wide: an icon from the panel let go here goes to the strip's
+    /// end. An icon of the strip let go here stays where it was.
+    Island,
     /// On the open overflow panel: into the overflow.
     Overflow,
+    /// In the open overflow panel, before cell `n` (`n` equal to the shown count: at the end, issue 2483).
+    OverflowAt(usize),
     /// Nowhere: the icon stays where it was.
     Nowhere,
 }
@@ -211,10 +326,17 @@ pub fn drop_target(g: &Geometry, cursor: (i32, i32)) -> DropTarget {
         return DropTarget::Nowhere;
     }
     let cell = px(cell_w(), g.scale).max(1);
-    let origin = g.glass.left + px(SIDE_PAD, g.scale);
+    let chev_w = px(CHEVRON_W, g.scale);
+    let pad = g.glass.left + px(SIDE_PAD, g.scale);
+    let left = g.chevron && chevron_left();
+    if left && x >= pad && x < pad + chev_w {
+        return DropTarget::Chevron;
+    }
+    let origin = if left { pad + chev_w } else { pad };
     let rows = rows();
     let end = origin + cols_for(g.visible, rows) as i32 * cell;
-    if x >= g.glass.left && x < end {
+    let strip_start = if left { origin } else { g.glass.left };
+    if x >= strip_start && x < end {
         let raw = if rows == 1 {
             ((x - origin) as f32 / cell as f32 + 0.5).floor().max(0.0) as usize
         } else {
@@ -228,8 +350,11 @@ pub fn drop_target(g: &Geometry, cursor: (i32, i32)) -> DropTarget {
         };
         return DropTarget::Strip(raw.min(g.visible));
     }
-    if g.chevron && x >= end && x < end + px(CHEVRON_W, g.scale) {
+    if g.chevron && !left && x >= end && x < end + chev_w {
         return DropTarget::Chevron;
+    }
+    if x >= g.glass.left && x < g.glass.right {
+        return DropTarget::Island;
     }
     DropTarget::Nowhere
 }
@@ -264,13 +389,29 @@ pub fn drop_move(visible: &[usize], icon: usize, in_overflow: bool, target: Drop
         // An icon dragged OUT of the panel and let go on the chevron is meant for the strip: it becomes the strip's last cell. Since
         // new icons start in the panel the strip is often empty, and an empty strip is only its padding wide: without this there was
         // no place to drop the first icon (icons could not be brought from the panel to the bar).
-        DropTarget::Chevron if in_overflow => {
+        // (the rest of the island likewise: see `DropTarget::Island`)
+        DropTarget::Chevron | DropTarget::Island if in_overflow => {
             let at = visible.len();
             Some((Dest::Strip, if cap > 0 { at.min(cap - 1) } else { at }))
         }
         DropTarget::Chevron | DropTarget::Overflow => Some((Dest::Hidden, usize::MAX)),
-        DropTarget::Nowhere => None,
+        DropTarget::OverflowAt(_) | DropTarget::Island | DropTarget::Nowhere => None,
     }
+}
+
+/// Like [`drop_move`], but also knows the icons currently in the overflow panel so [`DropTarget::OverflowAt`] can reorder icons inside
+/// the panel or insert an icon from the strip at the chosen slot (issue 2483).
+pub fn drop_move_in(visible: &[usize], overflow: &[usize], icon: usize, target: DropTarget, cap: usize) -> Option<(Dest, usize)> {
+    if let DropTarget::OverflowAt(raw) = target {
+        return match overflow.iter().position(|&o| o == icon) {
+            Some(src) => {
+                let at = reorder_index(Some(src), raw);
+                (at != src).then_some((Dest::Hidden, at))
+            }
+            None => Some((Dest::Hidden, raw)),
+        };
+    }
+    drop_move(visible, icon, overflow.contains(&icon), target, cap)
 }
 
 // ---------------------------------------------------------------- the overflow panel
@@ -292,14 +433,18 @@ pub const OVF_EMPTY_H: f32 = 48.0;
 /// wanted. Programs give 16 px pictures (at 100 %), and the dock's size makes the place 12 to 24 px: scaled to 13.6 px such a
 /// picture is a blur, drawn at its own 16 px it is as sharp
 /// as the program made it. A picture far from the size wanted (a 32 px one in a 14 px place) is still scaled.
+/// Only a picture of the usual size ([`ICON`]) may be clearly larger than its place; another may by a tenth (32 px in the 30 px
+/// place of a 150 % screen). A larger one is scaled down to the place, like the 32 px ones: a program that gave a 24 px picture stood
+/// at 24 px in the hidden-icons panel, where every other icon has 16 to 20 px, and it jumped to that size while running when the
+/// program changed its picture for a larger one.
 pub fn picture_size(wanted: f32, own_px: u32, scale: f32) -> f32 {
     let own = own_px as f32 / if scale > 0.0 { scale } else { 1.0 };
-    if own_px > 0 && own >= wanted * 0.8 && own <= wanted * 1.25 { own } else { wanted }
+    if own_px > 0 && own >= wanted * 0.8 && own <= (wanted * 1.25).min(ICON.max(wanted * 1.1)) { own } else { wanted }
 }
 
 #[cfg(test)]
 mod picture_size_tests {
-    use super::{ClickKind, PointerButton, asks_for_menu, picture_size, pointer_click};
+    use super::{ClickKind, PointerButton, asks_for_menu, keeps_panel_open, picture_size, pointer_click};
 
     /// The compact tray: 18 px a cell instead of 24, the picture (16) still inside it. (The switch itself is one value for the whole
     /// process and is not flipped here: other tests of this file lay strips out at the same time.)
@@ -321,6 +466,17 @@ mod picture_size_tests {
         assert!(asks_for_menu(pointer_click(PointerButton::Right, 1)) && asks_for_menu(pointer_click(PointerButton::Right, 2)));
     }
 
+    /// Issue 1964: a single left click leaves the panel up for the second half of a double click; the double click and every other
+    /// choice put it away.
+    #[test]
+    fn only_a_single_left_click_keeps_the_panel_up() {
+        assert!(keeps_panel_open(pointer_click(PointerButton::Left, 1)));
+        assert!(!keeps_panel_open(pointer_click(PointerButton::Left, 2)), "the double click is the choice");
+        for kind in [ClickKind::LeftDouble, ClickKind::Middle, ClickKind::KeySelect, ClickKind::KeyContext, ClickKind::Right] {
+            assert!(!keeps_panel_open(kind), "{kind:?}");
+        }
+    }
+
     #[test]
     fn a_picture_close_to_its_place_is_drawn_at_its_own_pixels() {
         // the dock at 85 %: a 16 px picture in a 13.6 px place stays 16 px
@@ -334,6 +490,27 @@ mod picture_size_tests {
         assert_eq!(picture_size(24.0, 16, 1.0), 24.0);
         assert_eq!(picture_size(16.0, 0, 1.0), 16.0);
         assert_eq!(picture_size(16.0, 16, 0.0), 16.0);
+    }
+
+    /// Whatever size a program hands over, its picture stays in the place every icon has.
+    #[test]
+    fn no_picture_is_drawn_clearly_larger_than_its_place() {
+        use super::{ICON, OVF_ICON};
+        // the 24 px picture in the panel of hidden icons, and one in the strip
+        assert_eq!(picture_size(OVF_ICON, 24, 1.0), OVF_ICON);
+        assert_eq!(picture_size(ICON, 20, 1.0), ICON);
+        // the usual one keeps its own pixels there
+        assert_eq!(picture_size(OVF_ICON, 16, 1.0), 16.0);
+        // and so does a 32 px one on a 150 % screen, where the place has 30 px
+        assert_eq!((picture_size(OVF_ICON, 32, 1.5) * 1.5).round(), 32.0);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            for wanted in [12.0, 13.6, ICON, OVF_ICON, 24.0] {
+                for own in 1..=256 {
+                    let side = picture_size(wanted, own, scale);
+                    assert!(side <= f32::max(wanted * 1.1, ICON) && side >= wanted * 0.8, "{own} px at {scale} in {wanted}: {side}");
+                }
+            }
+        }
     }
 }
 
@@ -453,6 +630,24 @@ pub fn ovf_cell_in(count: usize, i: usize, limits: OvfLimits) -> [f32; 4] {
     // (a cell stays a square; in a panel made wider than its cells each stands in the middle of its column's share)
     let slot = limits.slot(cols);
     [OVF_PAD + (i % cols) as f32 * slot + (slot - OVF_CELL) / 2.0, OVF_PAD + (i / cols) as f32 * OVF_CELL, OVF_CELL, OVF_CELL]
+}
+
+/// The gap in the overflow panel's grid under `cursor` (device px, screen coordinates): `0..=shown`, before cell `n` (or after the last
+/// cell when equal to `shown`, issue 2483). Uses the same column width (`limits.slot`) and row height (`OVF_CELL`) as [`ovf_cell_in`].
+pub fn ovf_drop_slot(rect: Rect, scale: f32, total: usize, limits: OvfLimits, cursor: (i32, i32)) -> usize {
+    let g = ovf_grid(total, limits);
+    if g.shown == 0 || g.cols == 0 || g.rows == 0 {
+        return 0;
+    }
+    let s = scale.max(0.5);
+    let lx = (cursor.0 - rect.left) as f32 / s;
+    let ly = (cursor.1 - rect.top) as f32 / s;
+    let slot = limits.slot(g.cols).max(1.0);
+    let col = ((lx - OVF_PAD) / slot).floor().clamp(0.0, (g.cols - 1) as f32) as usize;
+    let row = ((ly - OVF_PAD) / OVF_CELL).floor().clamp(0.0, (g.rows - 1) as f32) as usize;
+    let in_col = (lx - OVF_PAD) - col as f32 * slot;
+    let after = usize::from(in_col > slot * 0.5);
+    (row * g.cols + col + after).min(g.shown)
 }
 
 #[cfg(test)]
@@ -607,8 +802,14 @@ pub enum ClickKind {
     Middle,
     /// Enter or Space on the icon.
     KeySelect,
-    /// The context-menu key or Shift+F10 on the icon.
+    /// The context menu key or Shift+F10 on the icon.
     KeyContext,
+    /// The pointer entered the icon.
+    HoverIn,
+    /// The pointer moved inside the icon.
+    HoverMove,
+    /// The pointer left the icon.
+    HoverOut,
 }
 
 /// The click a press of `button` is, given the toolkit's `click_count` for it (1 for the first press, 2 for the second of a double click,
@@ -626,6 +827,14 @@ pub fn pointer_click(button: PointerButton, click_count: usize) -> ClickKind {
 /// such a click while the menu is up (`dock::panel::menu_hold`); every other click is a choice and puts the panel away.
 pub fn asks_for_menu(kind: ClickKind) -> bool {
     kind == ClickKind::Right
+}
+
+/// Whether the panel of hidden icons stays up after this click. A single left click does: it may be the first half of a double
+/// click, and a panel that put itself away at once took the second press from the icon, so a program that opens its window on a
+/// double click (Steam, the user's PC, 2026-12-11; issue 1964) could not be opened from the panel. The panel still goes when the
+/// program comes to the front or the user clicks elsewhere, as for any lost foreground.
+pub fn keeps_panel_open(kind: ClickKind) -> bool {
+    kind == ClickKind::Left
 }
 
 /// How far (logical px) the pointer must go with the button held before a press on an icon is a drag and not a click.
@@ -833,7 +1042,14 @@ pub fn take_keyboard(hwnd: isize) -> bool {
 
 #[cfg(test)]
 mod tests {
-
+    #[test]
+    fn tray_hit_cells_cover_cross_padding_without_overlap() {
+        let height = crate::dock::layout::SIDE_HEIGHT;
+        assert_eq!(super::hit_cell_box_for(1, 1, 24.0), [24.0, 0.0, 24.0, height]);
+        assert_eq!(super::hit_cell_box_for(0, 2, 18.0), [0.0, 0.0, 18.0, height / 2.0]);
+        assert_eq!(super::hit_cell_box_for(1, 2, 18.0), [0.0, height / 2.0, 18.0, height / 2.0]);
+        assert_eq!(super::hit_cell_box_for(2, 2, 18.0), [18.0, 0.0, 18.0, height / 2.0]);
+    }
     #[test]
     fn two_rows_fill_column_by_column_and_take_half_the_width() {
         assert_eq!(super::cols_for(5, 2), 3);
@@ -863,13 +1079,13 @@ mod tests {
     }
 
     #[test]
-    fn a_few_icons_all_fit_and_the_chevron_is_there() {
+    fn a_few_icons_all_fit_and_nothing_waits_behind_a_chevron() {
         let l = layout(&ids(3), &[false; 3], 240.0);
         assert_eq!(l.visible, vec![0, 1, 2]);
         assert!(l.overflow.is_empty());
-        assert!(l.chevron);
-        assert_eq!(l.block_width(), 3.0 * 24.0 + 24.0);
-        assert_eq!(l.extra_width(), 96.0 + 8.0 + 1.0 + 8.0);
+        assert!(!l.chevron, "the panel holds nothing: there is no chevron");
+        assert_eq!(l.block_width(), 3.0 * 24.0);
+        assert_eq!(l.extra_width(), 72.0 + 8.0 + 1.0 + 8.0);
     }
 
     #[test]
@@ -924,6 +1140,29 @@ mod tests {
         assert_eq!(strip_limit(40.0), CHEVRON_W, "never below the chevron");
     }
 
+    #[test]
+    fn the_uncapped_limit_holds_every_icon_and_nothing_goes_to_the_overflow() {
+        // the cap of a 2560 px screen is 240 px: nine cells, and a tenth overflows
+        assert_eq!(capacity(MAX_STRIP_W), 9);
+        assert_eq!(layout(&ids(12), &[false; 12], MAX_STRIP_W).overflow, vec![9, 10, 11]);
+        // uncapped: all twelve stand, and with none hidden there is no chevron: nothing waits behind it
+        let l = layout(&ids(12), &[false; 12], UNCAPPED);
+        assert_eq!(l.visible, ids(12));
+        assert!(l.overflow.is_empty());
+        assert!(!l.chevron);
+        assert_eq!(l.block_width(), 12.0 * CELL);
+        assert_eq!(l.extra_width(), 12.0 * CELL + 2.0 * SEP_GAP + SEP_W);
+        // a hidden or never placed icon also stands in the strip while the switch is on
+        let mut hidden = vec![false; 12];
+        hidden[3] = true;
+        let l = layout(&ids(12), &hidden, UNCAPPED);
+        assert_eq!(l.visible, ids(12));
+        assert!(l.overflow.is_empty());
+        assert!(!l.chevron);
+        // an empty strip is still nothing
+        assert_eq!(layout(&[], &[], UNCAPPED), Layout::default());
+    }
+
     // ---- where things are
 
     fn glass() -> Rect {
@@ -935,11 +1174,23 @@ mod tests {
     fn cells_stand_after_the_islands_padding_centred_in_its_height() {
         let r = cell_rect(glass(), 1.0, 0);
         assert_eq!(r, Rect::new(2156, 1346, 2180, 1370));
+        let hit = hit_cell_rect(glass(), 1.0, 0);
+        assert_eq!(hit, Rect::new(2156, 1334, 2180, 1382));
+        assert!(hit.contains(2160, 1335));
+        assert!(!r.contains(2160, 1335));
         assert_eq!(cell_rect(glass(), 1.0, 3).left, 2156 + 72);
         let c = chevron_rect(glass(), 1.0, 3);
         assert_eq!((c.left, c.width(), c.height()), (2156 + 72, 24, 24));
+        let chevron_hit = hit_chevron_rect(glass(), 1.0, 3);
+        assert_eq!(chevron_hit, Rect::new(2228, 1334, 2252, 1382));
+        assert!(chevron_hit.contains(2230, 1335));
+        assert!(chevron_hit.contains(2230, 1380));
+        assert!(!c.contains(2230, 1335));
+        assert!(!chevron_hit.contains(2227, 1358));
+        assert!(!chevron_hit.contains(2252, 1358));
         // 150 %: 36 px cells, 12 px padding
         let g = Rect::new(3000, 2000, 3600, 2072);
+        assert_eq!(hit_chevron_rect(g, 1.5, 3), Rect::new(3120, 2000, 3156, 2072));
         let r = cell_rect(g, 1.5, 2);
         assert_eq!((r.left, r.top, r.width()), (3000 + 12 + 72, 2000 + 18, 36));
     }
@@ -962,13 +1213,15 @@ mod tests {
     }
 
     #[test]
-    fn the_chevron_takes_a_drop_and_the_rest_of_the_island_does_not() {
+    fn the_chevron_and_the_rest_of_the_island_take_a_drop() {
         let g = geometry(4, None);
         let end = 2156 + 96;
         assert_eq!(drop_target(&g, (end, 1350)), DropTarget::Chevron);
         assert_eq!(drop_target(&g, (end + 23, 1350)), DropTarget::Chevron);
-        assert_eq!(drop_target(&g, (end + 24, 1350)), DropTarget::Nowhere, "the separator and the symbols");
-        assert_eq!(drop_target(&g, (end + 200, 1350)), DropTarget::Nowhere);
+        assert_eq!(drop_target(&g, (end + 24, 1350)), DropTarget::Island, "the separator and the symbols");
+        assert_eq!(drop_target(&g, (end + 200, 1350)), DropTarget::Island);
+        assert_eq!(drop_target(&g, (g.glass.right - 1, 1350)), DropTarget::Island, "the clock");
+        assert_eq!(drop_target(&g, (g.glass.right, 1350)), DropTarget::Nowhere, "right of the island");
         // above or below the island
         assert_eq!(drop_target(&g, (2160, 1300)), DropTarget::Nowhere);
         assert_eq!(drop_target(&g, (2160, 1382)), DropTarget::Nowhere);
@@ -977,9 +1230,9 @@ mod tests {
     }
 
     #[test]
-    fn with_no_chevron_there_is_no_chevron_drop() {
+    fn with_no_chevron_the_place_after_the_strip_is_the_island() {
         let g = Geometry { chevron: false, ..geometry(2, None) };
-        assert_eq!(drop_target(&g, (2156 + 48, 1350)), DropTarget::Nowhere);
+        assert_eq!(drop_target(&g, (2156 + 48, 1350)), DropTarget::Island);
     }
 
     #[test]
@@ -1024,6 +1277,38 @@ mod tests {
         assert_eq!(drop_move(&[5, 7, 9], 2, true, DropTarget::Chevron, 9), Some((Dest::Strip, 3)));
         assert_eq!(drop_move(&[], 4, true, DropTarget::Chevron, 6), Some((Dest::Strip, 0)));
         assert_eq!(drop_move(&[1, 2, 3], 4, true, DropTarget::Chevron, 3), Some((Dest::Strip, 2)), "a full strip: the last place");
+        // the rest of the island: an icon from the panel goes to the strip's end, one of the strip stays
+        assert_eq!(drop_move(&[5, 7, 9], 2, true, DropTarget::Island, 9), Some((Dest::Strip, 3)));
+        assert_eq!(drop_move(&[], 4, true, DropTarget::Island, 6), Some((Dest::Strip, 0)));
+        assert_eq!(drop_move(&[1, 2, 3], 4, true, DropTarget::Island, 3), Some((Dest::Strip, 2)));
+        assert_eq!(drop_move(&[5, 7, 9], 7, false, DropTarget::Island, 9), None);
+    }
+
+    #[test]
+    fn overflow_icons_can_be_reordered_and_strip_icons_insert_at_the_chosen_gap() {
+        let vis = [0, 1];
+        let ovf = [2, 3, 4, 5];
+        // icon 2 (slot 0) dropped before slot 3 -> lands at index 2 without itself
+        assert_eq!(drop_move_in(&vis, &ovf, 2, DropTarget::OverflowAt(3), 9), Some((Dest::Hidden, 2)));
+        // icon 5 (slot 3) dropped at the front -> lands at index 0
+        assert_eq!(drop_move_in(&vis, &ovf, 5, DropTarget::OverflowAt(0), 9), Some((Dest::Hidden, 0)));
+        // dropped at its own left or right edge -> no move
+        assert_eq!(drop_move_in(&vis, &ovf, 3, DropTarget::OverflowAt(1), 9), None);
+        assert_eq!(drop_move_in(&vis, &ovf, 3, DropTarget::OverflowAt(2), 9), None);
+        // icon from the strip dropped before slot 1 -> hidden at index 1
+        assert_eq!(drop_move_in(&vis, &ovf, 0, DropTarget::OverflowAt(1), 9), Some((Dest::Hidden, 1)));
+
+        // gap hit-testing on a 2x4 grid (8 icons, 4 cols x 2 rows) at 1x scale
+        let limits = OvfLimits::UNBOUNDED;
+        let (w, h) = ovf_size_in(8, limits);
+        let rect = Rect::new(100, 200, 100 + w as i32, 200 + h as i32);
+        // left half of cell 0 -> gap 0; right half of cell 0 -> gap 1
+        assert_eq!(ovf_drop_slot(rect, 1.0, 8, limits, (100 + 10, 200 + 16)), 0);
+        assert_eq!(ovf_drop_slot(rect, 1.0, 8, limits, (100 + 30, 200 + 16)), 1);
+        // second row, right half of last cell (cell 7) -> gap 8
+        assert_eq!(ovf_drop_slot(rect, 1.0, 8, limits, (100 + w as i32 - 10, 200 + h as i32 - 12)), 8);
+        // empty panel -> gap 0
+        assert_eq!(ovf_drop_slot(rect, 1.0, 0, limits, (120, 220)), 0);
     }
 
     #[test]
@@ -1371,5 +1656,20 @@ mod tests {
     #[test]
     fn asking_for_no_window_gives_no_keyboard() {
         assert!(!take_keyboard(0));
+    }
+
+    #[test]
+    fn chevron_left_places_arrow_before_cells_when_shown() {
+        assert_eq!(cells_x_for(false, true), 0.0);
+        assert_eq!(cells_x_for(true, false), 0.0);
+        assert_eq!(cells_x_for(true, true), CHEVRON_W);
+        assert_eq!(chevron_x_for(3, true), 0.0);
+        assert_eq!(chevron_x_for(3, false), 3.0 * cell_w());
+        let g = glass();
+        let ch = chevron_rect_for(g, 1.0, 3, true);
+        let c0 = cell_rect_for(g, 1.0, 0, true, true);
+        assert_eq!(ch.left, g.left + px(SIDE_PAD, 1.0));
+        assert_eq!(c0.left, ch.right);
+        assert_eq!(cell_rect_for(g, 1.0, 0, false, true).left, g.left + px(SIDE_PAD, 1.0));
     }
 }

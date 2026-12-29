@@ -5,12 +5,14 @@
 //! * a way to READ it once (blocking: a worker thread, never the UI thread);
 //! * a way to FOLLOW it: the callback is called from the source's own thread when the system says something changed. These are
 //!   events from the system (COM and WinRT callbacks), never a polling loop. Where Windows offers no event it is said in that
-//!   module and the poll is the caller's, no faster than once in 5 s and only while the panel is open.
+//!   module and the poll is the caller's, no faster than once in 5 s and only while the panel is open (`netspeed`: once a second,
+//!   only while the island shows the speed).
 //!
 //! | module | source | events | runs |
 //! |---|---|---|---|
 //! | `audio` | Core Audio: the default output's volume, mute, name and the list of outputs | `IAudioEndpointVolumeCallback`, `IMMNotificationClient` | a thread of its own (COM MTA), from the first `subscribe`, until the process ends: the island shows it all the time |
 //! | `network` | WinRT `NetworkInformation`: Ethernet / Wi-Fi (name, bars) / not connected | `NetworkStatusChanged` (no event for a Wi-Fi signal that only gets stronger or weaker: the panel asks again every 5 s while open) | a thread of its own (MTA), for the life of the process: the island shows it all the time |
+//! | `netspeed` | IP Helper `GetIfTable2`: the bytes received and sent by the network cards | none: read every second while the island shows the speed | nothing of its own |
 //! | `media` | WinRT `GlobalSystemMediaTransportControlsSessionManager` | sessions, current session, playback info, media properties | a thread of its own while the panel is open |
 //! | `bluetooth` | WinRT `Radio` (on / off), the paired and the connected devices | `Radio.StateChanged`, a `DeviceWatcher` | a thread of its own while the panel is open |
 //! | `wifi` | WinRT `Radio` (on / off) and the Native Wifi API: the networks in range, which is connected, which are saved | WLAN notifications (scan ended, connected, disconnected), `Radio.StateChanged` | a thread of its own while the panel is open |
@@ -23,7 +25,8 @@
 //!
 //! Nothing here changes a setting by itself: the writes (`audio::set_volume`, `audio::set_muted`, `media::Transport`,
 //! `brightness::Screens::set`, `audio::set_default_output`, the microphone's three, `radio::set`, `wifi::connect`, `wifi::connect_with_password`,
-//! `wifi::disconnect`, `toggles::set_dark`, `toggles::set_awake`, `toggles::set_power_mode`, `btaudio::set_connected`, `appvolume::set_mixer_level`)
+//! `wifi::disconnect`, `toggles::set_dark`, `toggles::set_awake`, `toggles::set_power_mode`, `btaudio::set_connected`, `appvolume::set_mixer_level`,
+//! `appvolume::set_device_level`)
 //! are called only as the direct result of the user's click or drag in the panel.
 //!
 //! COM: the audio, WinRT and brightness threads are initialised as MTA (what these APIs and their callbacks want). None of them is
@@ -33,7 +36,9 @@ pub mod audio;
 pub mod bluetooth;
 pub mod brightness;
 pub mod btaudio;
+pub mod hyperwatch;
 pub mod media;
+pub mod netspeed;
 pub mod network;
 pub mod inuse;
 pub mod power;
@@ -91,6 +96,11 @@ impl<T: Clone + PartialEq + Send + 'static> Hub<T> {
     /// What was published last (`None` before the first reading).
     pub fn latest(&self) -> Option<T> {
         self.0.inner.lock().latest.clone()
+    }
+
+    /// Drops the cached reading when no OS listener stays active, so a later subscriber never gets a stale snapshot.
+    pub(crate) fn clear(&self) {
+        self.0.inner.lock().latest = None;
     }
 
     /// Follows the hub: `callback` is called with the latest value at once (when there is one) and at every change after it, from

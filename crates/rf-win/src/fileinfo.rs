@@ -9,10 +9,10 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetCompressedFileSizeW, GetDiskFreeSpaceW, GetVolumeInformationW, GetVolumePathNameW,
     INVALID_FILE_SIZE, OPEN_EXISTING, SetFileAttributesW,
 };
-use windows::Win32::UI::Shell::{ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, AssocQueryStringW};
+use windows::Win32::UI::Shell::{ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR, ASSOCSTR_FRIENDLYAPPNAME, ASSOCSTR_FRIENDLYDOCNAME, AssocQueryStringW};
 use windows::core::{PCWSTR, PWSTR, w};
 
-use crate::wide::{from_wide, wide};
+use crate::wide::{exact, from_wide, wide};
 
 #[derive(Debug, Clone, Default)]
 pub struct Info {
@@ -26,6 +26,8 @@ pub struct Info {
     pub attrs: u32,
     /// Friendly name of the app that opens this type ("Fotoğraflar"). Files only.
     pub opens_with: Option<String>,
+    /// The name Windows gives this file type. Files only. It is the name Explorer shows in Properties.
+    pub type_name: Option<String>,
 }
 
 fn ms(t: std::io::Result<std::time::SystemTime>) -> i64 {
@@ -35,32 +37,86 @@ fn ms(t: std::io::Result<std::time::SystemTime>) -> i64 {
         .unwrap_or(0)
 }
 
+/// Whether a name in `path` ends in a space or a dot, as in `C:\Windows \System32`. Explorer can't make such a folder. They are
+/// used to pass for Windows' own, so an antivirus may keep one as a trap and stop the program that asks for write access in it:
+/// holding the Last Access time asks for that, and measuring `C:\` got rustyfiles frozen (issue 6692). What is in such a folder is
+/// opened for reading only, and its Last Access time is not kept.
+pub(crate) fn has_look_alike_name(path: &Path) -> bool {
+    path.to_string_lossy().split(['\\', '/']).any(|name| name != "." && name != ".." && name.ends_with([' ', '.']))
+}
+
+/// Runs `read` (code that opens `path` to look inside it) and puts the file's Last Access time back if it changed meanwhile.
+///
+/// WHY (issue 3297): the Properties window reads the file's property store, version info and signature, and NTFS stamps the file
+/// with the time of those reads; Explorer's Properties leaves the time alone. A read cannot be told to skip the stamp from outside
+/// (only a handle of our own can ask for that, and the shell's and the signature check's handles are not ours), so the time is
+/// read first and written back after, through a handle opened for attributes only. A file that cannot be opened that way (a
+/// read-only share, no right to write attributes) is left as `read` made it, and so is one under a look-alike name.
+pub fn keeping_access_time<T>(path: &Path, read: impl FnOnce() -> T) -> T {
+    use std::os::windows::fs::OpenOptionsExt;
+    if has_look_alike_name(path) {
+        return read();
+    }
+    // FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, and backup semantics so that a folder opens too
+    let keeper = std::fs::OpenOptions::new().access_mode(0x80 | 0x100).share_mode(7).custom_flags(0x0200_0000).open(path).ok();
+    let before = keeper.as_ref().and_then(|f| f.metadata().ok()).and_then(|m| m.accessed().ok());
+    let out = read();
+    if let (Some(f), Some(before)) = (keeper.as_ref(), before)
+        && f.metadata().ok().and_then(|m| m.accessed().ok()).is_some_and(|now| now != before)
+    {
+        let _ = f.set_times(std::fs::FileTimes::new().set_accessed(before));
+    }
+    out
+}
+
 pub fn info(path: &Path) -> std::io::Result<Info> {
-    let m = std::fs::metadata(path)?;
+    let mut info = info_for_totals(path)?;
+    if !info.is_dir {
+        info.opens_with = opens_with(path);
+        info.type_name = type_name(path);
+    }
+    Ok(info)
+}
+
+/// [`info`] without the default app's and the type's names: about 2 ms each, and totals show neither.
+pub fn info_for_totals(path: &Path) -> std::io::Result<Info> {
+    let m = std::fs::metadata(exact(path))?;
     let is_dir = m.is_dir();
     Ok(Info {
         is_dir,
         size: if is_dir { 0 } else { m.len() },
-        size_on_disk: if is_dir { None } else { size_on_disk(path) },
+        size_on_disk: if is_dir { None } else { size_on_disk(path, m.len()) },
         created_ms: ms(m.created()),
         modified_ms: ms(m.modified()),
         accessed_ms: ms(m.accessed()),
         attrs: m.file_attributes(),
-        opens_with: if is_dir { None } else { opens_with(path) },
+        opens_with: None,
+        type_name: None,
     })
 }
 
-/// Bytes the file occupies: compressed size rounded up to whole clusters.
-pub fn size_on_disk(path: &Path) -> Option<u64> {
-    let w = wide(path);
+/// Bytes the file of `size` bytes occupies: compressed size rounded up to whole clusters (its plain size on a router's share, which
+/// is not asked for the compressed one).
+pub fn size_on_disk(path: &Path, size: u64) -> Option<u64> {
+    let raw = if crate::netprobe::on_router_share(path) { size } else { held_bytes(path)? };
+    let cluster = cluster_size(path).unwrap_or(4096).max(1);
+    Some(raw.div_ceil(cluster) * cluster)
+}
+
+/// What the file system holds of the file's data: less than its size for an NTFS-compressed or
+/// sparse file, its size for any other. `None` when it can't be told, and always on a share of this PC's router: the question can
+/// take a router down (see netprobe's "router shares"), and the caller has the file's plain size.
+pub fn held_bytes(path: &Path) -> Option<u64> {
+    if crate::netprobe::on_router_share(path) {
+        return None;
+    }
+    let w = wide(&*exact(path));
     let mut high = 0u32;
     let low = unsafe { GetCompressedFileSizeW(PCWSTR(w.as_ptr()), Some(&mut high)) };
     if low == INVALID_FILE_SIZE && unsafe { windows::Win32::Foundation::GetLastError() }.0 != 0 {
         return None;
     }
-    let raw = ((high as u64) << 32) | low as u64;
-    let cluster = cluster_size(path).unwrap_or(4096).max(1);
-    Some(raw.div_ceil(cluster) * cluster)
+    Some(((high as u64) << 32) | low as u64)
 }
 
 fn cluster_size(path: &Path) -> Option<u64> {
@@ -77,20 +133,28 @@ fn cluster_size(path: &Path) -> Option<u64> {
 
 /// Friendly name of the default app for the file's type.
 pub fn opens_with(path: &Path) -> Option<String> {
-    let ext = path.extension()?.to_string_lossy().to_string();
-    let ext = wide(format!(".{ext}"));
-    let mut buf = [0u16; 260];
+    assoc_string(path, ASSOCSTR_FRIENDLYAPPNAME, w!("open"))
+}
+
+/// The name Windows gives the file type. Explorer shows this name in Properties.
+/// An archive therefore carries the full name its program registered for the type.
+/// The name follows the Windows display language. It is `None` when Windows knows no name for the type.
+pub fn type_name(path: &Path) -> Option<String> {
+    assoc_string(path, ASSOCSTR_FRIENDLYDOCNAME, PCWSTR::null())
+}
+
+fn assoc_string(path: &Path, what: ASSOCSTR, verb: PCWSTR) -> Option<String> {
+    let ext = wide(format!(".{}", rf_core::openrules::type_ext(path)?));
+    let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     unsafe {
-        AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, PCWSTR(ext.as_ptr()), w!("open"), Some(PWSTR(buf.as_mut_ptr())), &mut len)
-            .ok()
-            .ok()?;
+        AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, what, PCWSTR(ext.as_ptr()), verb, Some(PWSTR(buf.as_mut_ptr())), &mut len).ok().ok()?;
     }
-    Some(from_wide(&buf)).filter(|s| !s.is_empty())
+    Some(from_wide(&buf)).filter(|s| !s.trim().is_empty())
 }
 
 fn zone_stream(path: &Path) -> std::ffi::OsString {
-    let mut s = path.as_os_str().to_owned();
+    let mut s = exact(path).as_os_str().to_owned();
     s.push(":Zone.Identifier");
     s
 }
@@ -159,6 +223,7 @@ pub fn unblock(path: &Path) -> std::io::Result<()> {
 
 /// Sets / clears read-only and hidden, keeping the other attribute bits.
 pub fn set_flags(path: &Path, readonly: Option<bool>, hidden: Option<bool>) -> std::io::Result<()> {
+    let path = &*exact(path);
     let cur = std::fs::metadata(path)?.file_attributes();
     let mut a = cur;
     let mut put = |bit: u32, on: Option<bool>| match on {
@@ -197,6 +262,7 @@ pub fn set_attrs(path: &Path, set: u32, clear: u32) -> std::io::Result<()> {
 
 /// Like `set_attrs`; true when the attributes actually changed.
 fn set_attrs_changed(path: &Path, set: u32, clear: u32) -> std::io::Result<bool> {
+    let path = &*exact(path);
     let cur = std::fs::symlink_metadata(path)?.file_attributes();
     let a = (cur & !(clear & SETTABLE)) | (set & SETTABLE);
     if a == cur {
@@ -213,6 +279,7 @@ fn set_attrs_changed(path: &Path, set: u32, clear: u32) -> std::io::Result<bool>
 /// not entered). Returns how many items changed; the first error stops. `cancel` is polled per item and ends
 /// the walk early with what was done so far.
 pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> bool) -> std::io::Result<usize> {
+    let dir = &*exact(dir);
     let mut changed = 0usize;
     if cancel() {
         return Ok(0);
@@ -225,7 +292,7 @@ pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> boo
     }
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d)? {
+        for e in std::fs::read_dir(exact(&d))? {
             if cancel() {
                 return Ok(changed);
             }
@@ -233,7 +300,7 @@ pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> boo
             if set_attrs_changed(&p, set, clear)? {
                 changed += 1;
             }
-            let m = std::fs::symlink_metadata(&p)?;
+            let m = std::fs::symlink_metadata(exact(&p))?;
             if m.is_dir() && m.file_attributes() & REPARSE_POINT == 0 {
                 stack.push(p);
             }
@@ -247,7 +314,7 @@ pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> boo
 pub fn set_compressed(path: &Path, on: bool) -> std::io::Result<()> {
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
-    let w = wide(path);
+    let w = wide(&*exact(path));
     let h = unsafe {
         CreateFileW(
             PCWSTR(w.as_ptr()),
@@ -269,7 +336,7 @@ pub fn set_compressed(path: &Path, on: bool) -> std::io::Result<()> {
 
 /// EFS encryption on or off (EncryptFileW / DecryptFileW).
 pub fn set_encrypted(path: &Path, on: bool) -> std::io::Result<()> {
-    let w = wide(path);
+    let w = wide(&*exact(path));
     if on {
         unsafe { EncryptFileW(PCWSTR(w.as_ptr())) }.map_err(os_err)
     } else {
@@ -314,6 +381,38 @@ pub fn share_of(dir: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_read_that_stamps_the_access_time_is_undone() {
+        let dir = std::env::temp_dir().join(format!("rf-atime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(5 * 24 * 3600);
+        std::fs::File::options().write(true).open(&file).unwrap().set_times(std::fs::FileTimes::new().set_accessed(old)).unwrap();
+        let was = std::fs::metadata(&file).unwrap().accessed().unwrap();
+        // the stamp NTFS puts on a read, made by hand so the test does not depend on the volume's last-access setting
+        let out = keeping_access_time(&file, || {
+            std::fs::File::options().write(true).open(&file).unwrap().set_times(std::fs::FileTimes::new().set_accessed(std::time::SystemTime::now())).unwrap();
+            7
+        });
+        assert_eq!(out, 7);
+        assert_eq!(std::fs::metadata(&file).unwrap().accessed().unwrap(), was);
+        // a path that does not exist just runs the read
+        assert_eq!(keeping_access_time(&dir.join("none"), || 1), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue 6692: the names an antivirus may watch, on their own and above other folders.
+    #[test]
+    fn names_ending_in_a_space_or_a_dot_are_look_alikes() {
+        for p in [r"C:\Windows ", r"C:\Windows \System32", r"\\?\C:\Windows.\System32\x.dll", r"C:\a\b...", "C:/Windows /System32"] {
+            assert!(super::has_look_alike_name(std::path::Path::new(p)), "{p}");
+        }
+        for p in [r"C:\", r"C:\Windows\System32", r"\\?\C:\Program Files\a.b", r"\\.\C:\x", r"C:\a\..\b\.\c", r"C:\.git\ x", r"\\nas\media\"] {
+            assert!(!super::has_look_alike_name(std::path::Path::new(p)), "{p}");
+        }
+    }
+
     /// A stream written to a file is listed with its size; the file's own content is not.
     #[test]
     fn named_streams_are_listed() {
@@ -431,6 +530,26 @@ mod tests {
         set_flags(&f, Some(false), Some(false)).unwrap();
         let a = info(&f).unwrap().attrs;
         assert!(a & FILE_ATTRIBUTE_READONLY.0 == 0 && a & FILE_ATTRIBUTE_HIDDEN.0 == 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The totals get what [`info`] gives a file or a folder, without the two names.
+    #[test]
+    fn totals_info_is_info_without_the_names() {
+        let dir = std::env::temp_dir().join(format!("rf-totals-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        std::fs::write(&f, vec![b'x'; 5000]).unwrap();
+        for p in [&f, &dir] {
+            let (full, light) = (info(p).unwrap(), info_for_totals(p).unwrap());
+            assert_eq!(
+                (light.is_dir, light.size, light.size_on_disk, light.attrs, light.created_ms, light.modified_ms),
+                (full.is_dir, full.size, full.size_on_disk, full.attrs, full.created_ms, full.modified_ms)
+            );
+            assert_eq!((light.opens_with, light.type_name), (None, None));
+        }
+        let full = info(&f).unwrap();
+        assert_eq!((full.opens_with, full.type_name), (opens_with(&f), type_name(&f)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

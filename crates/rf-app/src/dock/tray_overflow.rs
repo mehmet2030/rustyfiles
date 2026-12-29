@@ -3,7 +3,8 @@
 //! user moved here, in rows of up to six, each a 20 px picture in a 40 px cell.
 //!
 //! WHAT IT DOES. A click on a cell is the click on the icon (left, right, middle, double): it goes to the program through the tray host.
-//! After a left, middle or double click the panel puts itself away (something was chosen). After a RIGHT click it stays: the program
+//! After a middle or double click the panel puts itself away (something was chosen); after a single left click it stays, so the second
+//! press of a double click still finds the icon (issue 1964), and goes when the program comes to the front. After a RIGHT click it stays: the program
 //! shows its own menu, and the panel is held up while that menu is and goes with it (`panel::hold_for_menu`, `geo::menu_hold`), as
 //! Windows' own panel does. (A click from the keyboard still puts the panel away: the view has stopped listening to keys by then.) Dragging a cell out of the panel onto a gap of
 //! the strip shows the icon again; dragging an icon of the strip onto the panel or onto the chevron hides it. The drag is followed by
@@ -20,19 +21,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::panel::{self as geo, CloseCause};
 use rf_win::dock::tray_strip as ts;
 
-use super::backdrop::IslandGlass;
 use super::panel_parts::Look;
 use super::tray_source;
 use super::tray_strip::{self, Source, TrayState};
 use crate::glass_watch::{self, PopupGlass};
 
 pub struct OverflowView {
-    island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
@@ -50,7 +49,7 @@ pub struct OverflowView {
 }
 
 impl OverflowView {
-    pub fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // the strip's state changed (an icon arrived, went, was dragged): the cells and the window's size follow
         // (a hidden window is not drawn again for it: nothing is notified while the panel is closed)
         let obs = cx.observe_global::<TrayState>(|this: &mut Self, cx| {
@@ -60,7 +59,6 @@ impl OverflowView {
             }
         });
         OverflowView {
-            island,
             hwnd: crate::look::window::hwnd_of(window),
             popup: None,
             _watch: None,
@@ -133,7 +131,7 @@ impl OverflowView {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(super::panel::OVERFLOW, cx) {
                 Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
-                None => PopupGlass::start_dock_panel(self.hwnd, dark),
+                None => PopupGlass::start_island_panel(self.hwnd, dark),
             });
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
@@ -196,10 +194,10 @@ impl Render for OverflowView {
         if !self.shown {
             return div().size_full().into_any_element();
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let pal = super::panel::palette(cx);
         let look = Look::of(pal);
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
-        let grown = super::grow_host::view_frame(super::panel::OVERFLOW, cx);
+        let grown = super::grow_host::view_frame(super::panel::OVERFLOW, window, cx);
         let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
@@ -255,16 +253,31 @@ impl Render for OverflowView {
                 .child(tray_strip::overflow_picture(k, ts::OVF_ICON, pal, cx));
             body = body.child(tray_strip::wire(cell, Source::Overflow(k)));
         }
+        // where a dragged icon would land inside the overflow panel (issue 2483)
+        if let Some(gap) = data.drop_gap
+            && data.count > 0
+        {
+            let [mx, my] = if gap < data.count {
+                let [cx_cell, cy_cell, _, _] = ts::ovf_cell_in(data.total, gap, data.limits);
+                [cx_cell - 1.0, cy_cell + 3.0]
+            } else {
+                let [cx_cell, cy_cell, cw_cell, _] = ts::ovf_cell_in(data.total, data.count - 1, data.limits);
+                [cx_cell + cw_cell - 1.0, cy_cell + 3.0]
+            };
+            body = body.child(div().absolute().left(px(mx)).top(px(my)).w(px(2.)).h(px(ts::OVF_CELL - 6.0)).rounded_full().bg(ring));
+        }
         // a dragged icon over the panel: the panel is the place to let it go
         if data.drop_into {
             let mut edge = ring;
             edge.a = 0.8;
             body = body.child(div().absolute().inset_0().rounded(px(8.)).border_2().border_color(edge));
         }
+        let font = super::host::dock_font(cx);
         div()
             .id("tray-overflow-panel")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))

@@ -26,7 +26,8 @@ pub struct HttpReader {
 
 fn agent() -> ureq::Agent {
     // (a piece not downloaded yet is waited for by the server: a read can take a while on a slow torrent)
-    ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(5))).timeout_recv_body(Some(Duration::from_secs(120))).http_status_as_error(false).build().into()
+    // (the address is on this PC: never through a proxy)
+    ureq::Agent::config_builder().proxy(None).timeout_connect(Some(Duration::from_secs(5))).timeout_recv_body(Some(Duration::from_secs(120))).http_status_as_error(false).build().into()
 }
 
 /// `bytes 0-0/12345` → 12345.
@@ -95,6 +96,7 @@ impl ByteReader for HttpReader {
 
 /// Opens a file being downloaded from its local stream; `name` gives its kind (its extension).
 pub fn open_stream(url: &str, name: &str) -> anyhow::Result<Media> {
+    crate::png::register();
     let reader = HttpReader::open(url)?;
     let src = open_reader_within(name, Arc::new(reader), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers(), crate::source::WHOLE_FILE_MAX)
         .map_err(|e| anyhow!("{name}: {e}"))?;

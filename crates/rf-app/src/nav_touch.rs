@@ -235,6 +235,8 @@ mod tests {
     /// A file called `x.001` that is locked against being opened: the first bytes of it cannot be read. What the UI thread asks
     /// (name only) must not depend on that: it did, while `may_hold_archive` and the tab icon went through `is_browsable`, which
     /// opens a `.001` file to see what it is. Reading the file on a WSL path is the first touch of it.
+    // Holding the file open with share_mode requires Windows (#5071).
+    #[cfg(windows)]
     #[test]
     fn a_split_volume_name_is_never_opened_by_the_name_checks() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -358,7 +360,7 @@ mod tests {
             assert!(bad.is_empty(), "{file}: `{}` asks the disk on the UI thread with {bad:?}", head.trim());
         }
         // the sidebar's item is a multi-line signature
-        let item = body_of(workspace, "    fn sidebar_item(\n");
+        let item = body_of(workspace, "    fn sidebar_item_with_shell_icon(\n");
         assert!(offenders(&item).is_empty(), "workspace: sidebar_item asks the disk on the UI thread with {:?}", offenders(&item));
     }
 }

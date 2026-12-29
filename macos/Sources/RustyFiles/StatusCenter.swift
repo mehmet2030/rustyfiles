@@ -22,16 +22,23 @@ final class StatusCenter {
         let folder: URL?
         private(set) var done: UInt64 = 0
         private(set) var total: UInt64 = 0
+        /// `done` and `total` are items, not bytes (a move on one disk, the organizer).
+        private(set) var inItems = false
         private(set) var state: State = .running
         let cancel: (() -> Void)?
         /// Pauses (true) or resumes the work; nil: it can't be paused.
         var pause: ((Bool) -> Void)?
         private(set) var isPaused = false
+        /// It runs, but nothing moves for now: a download paused in the add-on, or a torrent that only uploads.
+        private(set) var isResting = false
+        /// Plays what is arriving (a torrent's video, from HyperDownload's stream); nil: nothing to watch.
+        @MainActor var watch: (() -> Void)? { didSet { StatusCenter.shared.changed() } }
         let started = Date()
         private(set) var ended: Date?
         /// Bytes a second, smoothed so the number does not jump about.
         private(set) var speed: Double = 0
         private var lastSample: (time: Date, done: UInt64)?
+        private var cloned: UInt64 = 0
         /// The first progress this run saw: a resumed transfer starts with bytes that were
         /// already there, which say nothing about its speed.
         private var firstSample: (time: Date, done: UInt64)?
@@ -52,8 +59,30 @@ final class StatusCenter {
             StatusCenter.shared.changed()
         }
 
-        @MainActor func update(done: UInt64, total: UInt64) {
+        /// Told by the work itself; the pause button is not touched.
+        @MainActor func setResting(_ on: Bool) {
+            guard isResting != on else { return }
+            isResting = on
+            StatusCenter.shared.changed()
+        }
+
+        /// The two amounts in words: "3 MB" and "10 MB", or "3" and "5 items".
+        var amounts: (done: String, total: String) {
+            guard inItems else { return (formatSize(bytes: done), formatSize(bytes: total)) }
+            let n = Int(total)
+            return (Int(done).formatted(), n == 1 ? String(localized: "1 item") : String(localized: "\(n) items"))
+        }
+
+        /// `cloned`: how much of `done` came as clones.
+        @MainActor func update(done: UInt64, total: UInt64, cloned: UInt64 = 0, inItems: Bool = false) {
             let now = Date()
+            self.inItems = inItems
+            if cloned > self.cloned {
+                // a clone is there at once, so its bytes count neither for the speed nor for the average
+                firstSample?.done += cloned - self.cloned
+                if lastSample != nil { lastSample = (now, done) }
+                self.cloned = cloned
+            }
             if let last = lastSample {
                 let dt = now.timeIntervalSince(last.time)
                 if dt >= 0.2, done >= last.done {
@@ -61,7 +90,7 @@ final class StatusCenter {
                     speed = speed == 0 ? instant : speed * 0.75 + instant * 0.25
                     lastSample = (now, done)
                 }
-            } else {
+            } else if !inItems {
                 lastSample = (now, done)
                 firstSample = (now, done)
             }
@@ -166,7 +195,22 @@ final class StatusCenter {
         changed()
     }
 
+    private var awake: NSObjectProtocol?
+
+    /// The Mac does not fall asleep on its own while an operation works, as on Windows (#3083). Not held for one that is
+    /// paused or rests, or that has nothing measured yet: it may wait for an answer, and nobody may be there all night.
+    private func holdAwake() {
+        let works = cards.contains { $0.state == .running && !$0.isPaused && !$0.isResting && $0.total > 0 }
+        if works, awake == nil {
+            awake = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "rustyfiles is working on files")
+        } else if !works, let a = awake {
+            ProcessInfo.processInfo.endActivity(a)
+            awake = nil
+        }
+    }
+
     func changed() {
+        holdAwake()
         NotificationCenter.default.post(name: .rfStatusCenterChanged, object: nil)
     }
 }
@@ -293,6 +337,8 @@ final class StatusCardView: HoverView {
     private let button = IconButton(icon: "x", size: NSSize(width: 28, height: 28), iconSize: 14)
     /// Pause and resume, for work that can wait (copies and moves, issue 322).
     private let pauseButton = IconButton(icon: "pause", size: NSSize(width: 28, height: 28), iconSize: 14)
+    /// Watch while it downloads (a torrent's video, rf-app hyperdownload.rs "İzle").
+    private let watchButton = IconButton(icon: "circle-play", size: NSSize(width: 28, height: 28), iconSize: 14, tooltip: String(localized: "Watch"))
 
     init(_ card: StatusCenter.Card) {
         self.card = card
@@ -306,8 +352,17 @@ final class StatusCardView: HoverView {
             self.needsLayout = true
             self.needsDisplay = true
         }
+        watchButton.tint = { $0.accent }
+        watchButton.action = { [weak self] _ in self?.card.watch?() }
         addSubview(button)
         addSubview(pauseButton)
+        addSubview(watchButton)
+    }
+
+    /// The buttons at the right edge while the work runs: × and, when it has them, pause and watch.
+    private var runningButtons: CGFloat {
+        guard card.state == .running else { return 1 }
+        return 1 + (card.pause != nil ? 1 : 0) + (card.watch != nil ? 1 : 0)
     }
 
     @available(*, unavailable)
@@ -326,6 +381,8 @@ final class StatusCardView: HoverView {
         button.frame = NSRect(x: bounds.width - 8 - 28, y: (bounds.height - 28) / 2, width: 28, height: 28)
         pauseButton.frame = button.frame.offsetBy(dx: -30, dy: 0)
         pauseButton.isHidden = card.state != .running || card.pause == nil
+        watchButton.isHidden = card.state != .running || card.watch == nil
+        watchButton.frame = (pauseButton.isHidden ? button.frame : pauseButton.frame).offsetBy(dx: -30, dy: 0)
         pauseButton.icon = card.isPaused ? "play" : "pause"
         pauseButton.toolTip = card.isPaused ? String(localized: "Resume") : String(localized: "Pause")
         switch card.state {
@@ -348,7 +405,7 @@ final class StatusCardView: HoverView {
         path.fill()
         p.border.setStroke()
         path.stroke()
-        let textW = bounds.width - 12 - (card.state == .running && card.pause != nil ? 74 : 44)
+        let textW = bounds.width - 12 - 14 - 30 * runningButtons
         Draw.text(card.title, in: NSRect(x: 12, y: 8, width: textW, height: 20), font: Metrics.textSm, color: p.text)
         var first = "", second = ""
         var color = p.textSecondary
@@ -360,7 +417,7 @@ final class StatusCardView: HoverView {
             if card.total > 0 {
                 let f = Double(card.done) / Double(card.total)
                 Draw.roundedRect(NSRect(x: bar.minX, y: bar.minY, width: bar.width * CGFloat(min(max(f, 0), 1)), height: 4), radius: 2, fill: p.accent)
-                first = String(localized: "\(formatSize(bytes: card.done)) of \(formatSize(bytes: card.total))") + " · \(Int(f * 100))%"
+                first = String(localized: "\(card.amounts.done) of \(card.amounts.total)") + " · \(Int(f * 100))%"
                 // "48.3 MB/s · about 2 min left"
                 var parts: [String] = []
                 if !speed.isEmpty { parts.append(speed) }
@@ -371,16 +428,16 @@ final class StatusCardView: HoverView {
                 first = String(localized: "Waiting for the other device…")
             }
         case .done:
-            first = card.total > 0 ? String(localized: "Done · \(formatSize(bytes: card.total))") : String(localized: "Done")
+            first = card.total > 0 ? String(localized: "Done · \(card.amounts.total)") : String(localized: "Done")
             let avg = card.averageSpeed.map { formatSize(bytes: UInt64($0)) + "/s" } ?? ""
             second = String(localized: "in \(StatusCenter.duration(card.elapsed))") + (avg.isEmpty ? "" : " · " + String(localized: "\(avg) on average"))
         case .cancelled:
             first = String(localized: "Stopped")
-            if card.total > 0 { second = String(localized: "\(formatSize(bytes: card.done)) of \(formatSize(bytes: card.total)) had arrived") }
+            if card.total > 0 { second = String(localized: "\(card.amounts.done) of \(card.amounts.total) had arrived") }
         case .failed(let message):
             first = message
             color = p.danger
-            if card.total > 0 { second = String(localized: "\(formatSize(bytes: card.done)) of \(formatSize(bytes: card.total)) had arrived") }
+            if card.total > 0 { second = String(localized: "\(card.amounts.done) of \(card.amounts.total) had arrived") }
         }
         let y0: CGFloat = card.state == .running ? 42 : 32
         Draw.text(first, in: NSRect(x: 12, y: y0, width: textW, height: 16), font: Metrics.textXs, color: color)
@@ -663,7 +720,8 @@ final class PrimaryButton: HoverView {
 /// rustyfiles; then "Ferry settings…" (or "Turn on Ferry…" while it is off).
 @MainActor
 enum FerryMenu {
-    static func make(for urls: [URL]) -> NSMenuItem {
+    /// `airdrop`: false for the command bar's Ferry button, which has AirDrop as a button of its own beside it.
+    static func make(for urls: [URL], airdrop offersAirDrop: Bool = true) -> NSMenuItem {
         let item = NSMenuItem(title: String(localized: "Send with Ferry"), action: nil, keyEquivalent: "")
         item.image = Icons.menu("send")
         let sub = NSMenu()
@@ -685,7 +743,7 @@ enum FerryMenu {
             sub.addItem(.separator())
         }
         // Apple devices without rustyfiles: the system's own AirDrop window picks the device
-        if let airdrop = NSSharingService(named: .sendViaAirDrop), airdrop.canPerform(withItems: urls) {
+        if offersAirDrop, let airdrop = NSSharingService(named: .sendViaAirDrop), airdrop.canPerform(withItems: urls) {
             let i = ClosureMenuItem(title: "AirDrop…") { airdrop.perform(withItems: urls) }
             i.image = airdrop.image
             sub.addItem(i)

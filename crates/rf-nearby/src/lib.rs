@@ -36,6 +36,13 @@ const LINK_MARGIN: f64 = 0.85;
 /// Offers waiting for the user at once, from all devices together (one each).
 const MAX_WAITING_OFFERS: usize = 4;
 
+/// Pairings other devices started that wait for the user at once (anyone on the network can ask; reported privately).
+const MAX_WAITING_PAIRINGS: usize = 4;
+
+/// How many devices of the network are kept at most: anyone on it can announce as many as they like (reported privately). A trusted
+/// device is always taken.
+const MAX_PEERS: usize = 256;
+
 /// What the app tells the crate once, at start.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -605,7 +612,7 @@ impl Inner {
 
     /// Waits for this side's user on a pairing with `peer` over a connection this side opened (`outgoing`) or the peer did. `None`
     /// when another pairing with the same device is waiting already and wins over this one (see [`crossing_winner`]); a waiting one
-    /// that loses gets no answer (its receiver ends) and steps back quietly.
+    /// that loses gets no answer (its receiver ends) and steps back quietly. `None` too for a peer's when enough of them wait already.
     pub(crate) fn ask_pairing(&self, peer: &str, outgoing: bool) -> Option<(u64, oneshot::Receiver<bool>)> {
         let mut map = self.pairings.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = map.get(peer)
@@ -616,6 +623,10 @@ impl Inner {
             if !new_wins {
                 return None;
             }
+        }
+        let others = map.iter().filter(|(p, w)| p.as_str() != peer && !w.outgoing && !w.tx.is_closed()).count();
+        if !outgoing && others >= MAX_WAITING_PAIRINGS {
+            return None;
         }
         let (tx, rx) = oneshot::channel();
         let ticket = self.next_id();
@@ -632,31 +643,42 @@ impl Inner {
     }
 
     pub(crate) fn track(&self, tid: u64, conn: quinn::Connection) {
-        self.conns.lock().unwrap_or_else(|e| e.into_inner()).insert(tid, conn);
+        self.conns.lock().unwrap_or_else(|e| e.into_inner()).insert(tid, conn.clone());
+        // (cancelled while it was still connecting: there was no connection to close then)
+        if self.was_cancelled(tid) {
+            conn.close(3u32.into(), b"cancelled");
+        }
     }
 
+    /// The end of a transfer, once its result was made ([`Self::was_cancelled`] is asked for that).
     pub(crate) fn forget_transfer(&self, tid: u64) {
         self.conns.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
+        self.cancelled.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
     }
 
     pub(crate) fn was_cancelled(&self, tid: u64) -> bool {
         self.cancelled.lock().unwrap_or_else(|e| e.into_inner()).contains(&tid)
     }
 
-    fn addrs_of(&self, peer_id: &str) -> Option<Vec<SocketAddr>> {
+    pub(crate) fn addrs_of(&self, peer_id: &str) -> Option<Vec<SocketAddr>> {
         let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let s = peers.get(peer_id)?;
-        // IPv4 first: an IPv6 link-local address needs its interface, which a plain address can't carry
-        let mut addrs: Vec<IpAddr> = s.addrs.clone();
-        addrs.sort_by_key(|a| a.is_ipv6());
-        Some(addrs.into_iter().map(|a| SocketAddr::new(a, s.port)).collect())
+        let v6 = self.endpoint.local_addr().is_ok_and(|a| a.is_ipv6());
+        Some(usable_addrs(&s.addrs, s.port, v6))
     }
 
     pub(crate) fn peer_seen(&self, seen: discovery::Seen) {
         if seen.id == self.me.id || seen.proto != proto::PROTOCOL {
             return;
         }
-        self.peers.lock().unwrap_or_else(|e| e.into_inner()).insert(seen.id.clone(), seen);
+        let trusted = self.trust.lock().unwrap_or_else(|e| e.into_inner()).is_trusted_id(&seen.id);
+        {
+            let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            if !trusted && peers.len() >= MAX_PEERS && !peers.contains_key(&seen.id) {
+                return;
+            }
+            peers.insert(seen.id.clone(), seen);
+        }
         self.notify_peers();
     }
 
@@ -768,6 +790,34 @@ impl Inner {
 
     fn notify_peers(&self) {
         self.listener.peers_changed(self.peer_list());
+    }
+}
+
+/// The addresses of a device this endpoint can reach, IPv4 first: an IPv6 link-local address needs its interface, which a plain
+/// address can't carry. An IPv4 endpoint cannot send to an IPv6 address at all ("invalid remote address"), and a Mac's first
+/// announcement can hold its IPv6 address alone, its IPv4 one coming a few seconds later: such an address is left out, so the
+/// sender waits for the IPv4 one instead of failing (the first Windows to Mac transfer, 2026-12-13).
+fn usable_addrs(addrs: &[IpAddr], port: u16, endpoint_v6: bool) -> Vec<SocketAddr> {
+    let mut addrs: Vec<IpAddr> = addrs.iter().copied().filter(|a| endpoint_v6 || a.is_ipv4()).collect();
+    addrs.sort_by_key(|a| a.is_ipv6());
+    addrs.into_iter().map(|a| SocketAddr::new(a, port)).collect()
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::usable_addrs;
+    use std::net::{IpAddr, SocketAddr};
+
+    #[test]
+    fn an_ipv4_endpoint_is_given_ipv4_addresses_only() {
+        let v6: IpAddr = "2a02:ff0:2a10:6bc:4816:8fd:ee8f:95a7".parse().unwrap();
+        let v4: IpAddr = "192.168.1.20".parse().unwrap();
+        // a Mac's first announcement, its IPv6 address alone: nothing to try yet
+        assert!(usable_addrs(&[v6], 55771, false).is_empty());
+        // the IPv4 address once it came
+        assert_eq!(usable_addrs(&[v6, v4], 55771, false), vec![SocketAddr::new(v4, 55771)]);
+        // a dual-stack endpoint keeps both, IPv4 first
+        assert_eq!(usable_addrs(&[v6, v4], 1, true), vec![SocketAddr::new(v4, 1), SocketAddr::new(v6, 1)]);
     }
 }
 

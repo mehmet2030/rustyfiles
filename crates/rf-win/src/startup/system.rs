@@ -19,7 +19,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ELEVATION_REQUIRED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_STATISTICS, TokenElevationType, TokenElevationTypeLimited, TokenStatistics};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLongPathNameW};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Registry::{
@@ -456,6 +456,38 @@ fn shell_execute(file: &str, params: &str, dir: &str, show: i32, keep_process: b
     Ok((keep_process && !info.hProcess.is_invalid()).then_some(info.hProcess.0 as isize))
 }
 
+/// What [`create_process`] says of a program that asks for administrator rights.
+const NEEDS_ADMIN: &str = "the program asks for administrator rights; not started";
+
+/// Whether a program that asks for administrator rights may be started as Explorer starts it, through the shell: only when Windows
+/// would raise it with no question, so that a sign-in never shows a UAC prompt. That is an administrator's limited token
+/// (`limited_admin`) with "Elevate without prompting" (`ConsentPromptBehaviorAdmin` = 0). Explorer starts such a program silently
+/// there, and rustyfiles as the shell skipped it (Discord 2026-12-20: SteelSeries GG did not start at sign-in in shell mode). Pure.
+fn elevates_silently(consent_admin: Option<u32>, limited_admin: bool) -> bool {
+    limited_admin && consent_admin == Some(0)
+}
+
+/// [`elevates_silently`] for this sign-in: the token's elevation type and the UAC policy value, both read only.
+fn this_session_elevates_silently() -> bool {
+    let consent = windows_registry::LOCAL_MACHINE
+        .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System")
+        .and_then(|k| k.get_u32("ConsentPromptBehaviorAdmin"))
+        .ok();
+    let mut limited = false;
+    let mut token = HANDLE::default();
+    // SAFETY: the out-pointers are valid; the token is closed below.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_ok() {
+            let mut kind = TOKEN_ELEVATION_TYPE::default();
+            let mut returned = 0u32;
+            let got = GetTokenInformation(token, TokenElevationType, Some(&mut kind as *mut _ as *mut _), std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32, &mut returned);
+            limited = got.is_ok() && kind == TokenElevationTypeLimited;
+            let _ = CloseHandle(token);
+        }
+    }
+    elevates_silently(consent, limited)
+}
+
 /// `CreateProcess` on `program` (an absolute path), the command line `"program" args`. The process handle comes back when `keep_process`.
 fn create_process(program: &str, args: &str, dir: &str, show: i32, keep_process: bool) -> Result<Option<isize>, LaunchError> {
     let app = wide(program);
@@ -486,7 +518,7 @@ fn create_process(program: &str, args: &str, dir: &str, show: i32, keep_process:
     };
     if let Err(e) = created {
         return Err(LaunchError::Failed(if e.code() == windows::core::HRESULT::from_win32(ERROR_ELEVATION_REQUIRED.0) {
-            "the program asks for administrator rights; not started".to_string()
+            NEEDS_ADMIN.to_string()
         } else {
             e.to_string()
         }));
@@ -554,6 +586,23 @@ fn wait_for_handle(h: HANDLE, total_ms: u32, stop: &dyn Fn() -> bool) -> Result<
     })
 }
 
+/// Runs `f` on a thread of its own and waits for its answer for `limit` at most; an answer that comes later goes to `late`.
+///
+/// WHY: `CreateProcess` can itself hold for good. With K7's antivirus the start of its own tray program never came back in the shell
+/// mode, and none of the start-up programs after it was started (Discord, 1.3.5-beta.3).
+fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static, late: impl FnOnce(T) + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("start-up program".into())
+        .spawn(move || {
+            if let Err(e) = tx.send(f()) {
+                late(e.0);
+            }
+        })
+        .ok()?;
+    rx.recv_timeout(limit).ok()
+}
+
 impl Launcher for ShellLauncher {
     fn already_running(&mut self, entry: &StartupEntry) -> bool {
         // a fresh look: the list was read some time ago
@@ -566,7 +615,26 @@ impl Launcher for ShellLauncher {
         let wait = req.wait_exit_ms;
         let show = e.show.unwrap_or(SW_SHOWNORMAL.0);
         let handle = if !e.program.is_empty() && is_exe(&e.program) {
-            create_process(&e.program, &e.args, &e.working_dir, show, wait.is_some())?
+            let (file, params, dir) = (e.program.clone(), e.args.clone(), e.working_dir.clone());
+            let made = within(LAUNCH_LIMIT, move || create_process(&file, &params, &dir, show, wait.is_some()), |late| {
+                if let Ok(Some(h)) = late {
+                    // SAFETY: a process handle nobody took over.
+                    unsafe {
+                        let _ = CloseHandle(HANDLE(h as *mut _));
+                    }
+                }
+            })
+            .unwrap_or_else(|| Err(LaunchError::Failed("Windows did not answer in time; the program may still start".into())));
+            match made {
+                // a program that asks for administrator rights: through the shell as Explorer does, only where Windows raises it with
+                // no question (`elevates_silently`); otherwise it stays not started, and no sign-in shows a UAC prompt
+                Err(LaunchError::Failed(m)) if m == NEEDS_ADMIN && this_session_elevates_silently() => {
+                    let (file, params, dir) = (e.program.clone(), e.args.clone(), e.working_dir.clone());
+                    crate::sta::call(LAUNCH_LIMIT, move || shell_execute(&file, &params, &dir, show, wait.is_some()))
+                        .ok_or_else(|| LaunchError::Failed("the shell thread did not answer in time; the program may still start".into()))??
+                }
+                other => other?,
+            }
         } else {
             let (file, params, dir) = match &e.file_path {
                 Some(p) => (p.clone(), String::new(), String::new()),
@@ -635,17 +703,41 @@ impl RunOnceStore for RegistryRunOnce {
 /// An identifier of this sign-in: the logon session's LUID from the process token. A new sign-in is a new logon session, so the
 /// identifier is the same for a host the guard restarts and different at the next sign-in. Read-only.
 pub fn logon_session_key() -> Option<String> {
-    let mut token = HANDLE::default();
-    // SAFETY: the out-pointers are valid; the token is closed below.
-    unsafe {
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+    logon_session_keys().into_iter().min()
+}
+
+/// The LUIDs of this sign-in's logon sessions: the process token's, and its linked token's when there is one. With UAC on, one sign-in
+/// of an administrator is two logon sessions (the limited token and the elevated one), and a host started from the other side of that
+/// pair (after an update, from an elevated helper) read another key and started the whole start-up list again (Discord, 1.3.4).
+pub fn logon_session_keys() -> Vec<String> {
+    use windows::Win32::Security::{TOKEN_LINKED_TOKEN, TokenLinkedToken};
+    fn luid_of(token: HANDLE) -> Option<String> {
         let mut stats = TOKEN_STATISTICS::default();
         let mut returned = 0u32;
-        let got = GetTokenInformation(token, TokenStatistics, Some(&mut stats as *mut _ as *mut _), std::mem::size_of::<TOKEN_STATISTICS>() as u32, &mut returned);
-        let _ = CloseHandle(token);
-        got.ok()?;
+        // SAFETY: the out-pointer is valid for the size given.
+        unsafe { GetTokenInformation(token, TokenStatistics, Some(&mut stats as *mut _ as *mut _), std::mem::size_of::<TOKEN_STATISTICS>() as u32, &mut returned) }.ok()?;
         Some(format!("{:x}-{:x}", stats.AuthenticationId.HighPart, stats.AuthenticationId.LowPart))
     }
+    let mut token = HANDLE::default();
+    let mut keys = Vec::new();
+    // SAFETY: the out-pointers are valid; both tokens are closed below.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return keys;
+        }
+        keys.extend(luid_of(token));
+        let mut linked = TOKEN_LINKED_TOKEN::default();
+        let mut returned = 0u32;
+        if GetTokenInformation(token, TokenLinkedToken, Some(&mut linked as *mut _ as *mut _), std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32, &mut returned).is_ok()
+            && !linked.LinkedToken.is_invalid()
+        {
+            keys.extend(luid_of(linked.LinkedToken));
+            let _ = CloseHandle(linked.LinkedToken);
+        }
+        let _ = CloseHandle(token);
+    }
+    keys.dedup();
+    keys
 }
 
 /// Remembers, in a small file, which sign-in ran the start-up list: the file holds the sign-in's key. The file lives with the host's
@@ -655,24 +747,38 @@ pub fn logon_session_key() -> Option<String> {
 pub struct FileSessionMarker {
     path: PathBuf,
     key: String,
+    /// The other keys of this same sign-in (the linked token's): a file that holds one of them was written by this sign-in too.
+    also: Vec<String>,
 }
 
 impl FileSessionMarker {
     pub const FILE_NAME: &'static str = "shell-startup-session.txt";
 
     pub fn new(dir: &Path, key: &str) -> FileSessionMarker {
-        FileSessionMarker { path: dir.join(Self::FILE_NAME), key: key.trim().to_string() }
+        FileSessionMarker { path: dir.join(Self::FILE_NAME), key: key.trim().to_string(), also: Vec::new() }
+    }
+
+    /// The marker with every key of one sign-in: it writes the first (the smallest, the same from either side of the UAC pair) and
+    /// takes a file holding any of them as written by this sign-in.
+    pub fn with_keys(dir: &Path, keys: &[String]) -> FileSessionMarker {
+        let mut keys: Vec<String> = keys.iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
+        keys.sort();
+        keys.dedup();
+        let key = keys.first().cloned().unwrap_or_default();
+        FileSessionMarker { path: dir.join(Self::FILE_NAME), key, also: keys }
     }
 
     /// For this sign-in; `None` when the logon session cannot be read (the caller then decides what to do without a memory).
     pub fn for_this_sign_in(dir: &Path) -> Option<FileSessionMarker> {
-        logon_session_key().map(|k| FileSessionMarker::new(dir, &k))
+        let keys = logon_session_keys();
+        (!keys.is_empty()).then(|| FileSessionMarker::with_keys(dir, &keys))
     }
 }
 
 impl SessionMarker for FileSessionMarker {
     fn already_ran(&self) -> bool {
-        !self.key.is_empty() && std::fs::read_to_string(&self.path).is_ok_and(|t| t.trim() == self.key)
+        !self.key.is_empty()
+            && std::fs::read_to_string(&self.path).is_ok_and(|t| t.trim() == self.key || self.also.iter().any(|k| k == t.trim()))
     }
 
     fn mark_ran(&mut self) {
@@ -743,6 +849,33 @@ impl Pacer for ThreadPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that asks for administrator rights is started through the shell only where Windows raises it with no question: an
+    /// administrator's limited token and "Elevate without prompting". Never where a UAC prompt would come at sign-in.
+    #[test]
+    fn a_program_that_asks_for_admin_rights_starts_only_where_no_prompt_would_come() {
+        assert!(elevates_silently(Some(0), true));
+        for prompting in [1, 2, 3, 4, 5] {
+            assert!(!elevates_silently(Some(prompting), true), "{prompting}: Windows would ask");
+        }
+        assert!(!elevates_silently(None, true), "no policy value: the default, which asks");
+        assert!(!elevates_silently(Some(0), false), "a standard user or an elevated token: not this case");
+    }
+
+    /// A start that does not come back is given up after the limit, and what it answers later is not lost.
+    #[test]
+    fn a_start_that_holds_does_not_hold_the_list() {
+        assert_eq!(within(Duration::from_secs(20), || 7, |_| ()), Some(7));
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        let held = move || {
+            let _ = gone.recv();
+            8
+        };
+        assert_eq!(within(Duration::from_millis(30), held, move |v| tell.send(v).unwrap()), None);
+        go.send(()).unwrap();
+        assert_eq!(told.recv_timeout(Duration::from_secs(20)), Ok(8));
+    }
 
     /// Read-only: lists the machine's own sources. Whatever is there, the list must be consistent.
     #[test]
@@ -912,6 +1045,9 @@ mod tests {
         assert!(FileSessionMarker::new(&dir.join("deeper"), " 1a-2b\n").already_ran());
         assert!(!FileSessionMarker::new(&dir.join("deeper"), "1a-2c").already_ran());
         // the new sign-in marks over the old key
+        // one sign-in seen from either side of the UAC pair (the limited token and the elevated one) is the same sign-in
+        assert!(FileSessionMarker::with_keys(&dir.join("deeper"), &["1a-2c".into(), "1a-2b".into()]).already_ran());
+        assert!(!FileSessionMarker::with_keys(&dir.join("deeper"), &["1a-2c".into(), "1a-2d".into()]).already_ran());
         let mut second = FileSessionMarker::new(&dir.join("deeper"), "1a-2c");
         second.mark_ran();
         assert!(second.already_ran() && !first.already_ran());

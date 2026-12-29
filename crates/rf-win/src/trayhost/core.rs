@@ -30,9 +30,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::clicks::{self, ClickOutcome, ClickRequest};
-use super::model::{ApplyNote, ImageUpdate, Prepared};
+use super::model::{ApplyNote, IconId, ImageUpdate, Prepared};
 use super::shared::{Shared, bump};
 use super::traits::{Clock, IconPixels, OwnerSend, Raw, Relay, Relayed};
+use crate::tray_wire::click::HostEvent;
 use crate::tray_wire::forward::{Method, Outcome, reply_for};
 use crate::tray_wire::notify::{BalloonKind, Nim, NotifyIconRequest};
 use crate::tray_wire::rect::{IconRectQuery, RectPacking, pack_reply};
@@ -43,9 +44,9 @@ use crate::tray_wire::{DW_ICON_RECT, IconKey, TrayRequest, WireError, parse_copy
 pub struct CoreConfig {
     /// See the module docs.
     pub log_only: bool,
-    /// How to pack the replies to `Shell_NotifyIconGetRect`. `None` (the default) means the host does not answer those queries: they
-    /// are passed on to Explorer like everything else. The packing is UNVERIFIED (two sources disagree, probe P6 settles it), and a
-    /// wrong answer would put a program's flyout in the wrong place, which is worse than Explorer's answer.
+    /// How to pack the replies to `Shell_NotifyIconGetRect`. `None` means the host does not answer those queries: they are passed on
+    /// to Explorer like everything else, and with no Explorer every program is told the call failed (issue 1424). shell32's own
+    /// reading is [`RectPacking::OriginSize`] (see `tray_wire::rect`).
     pub rect_packing: Option<RectPacking>,
     /// For a comparison run only (`RUSTYFILES_TRAY_ANSWER_AS_EXPLORER=1`): pass Explorer's NO to a first add back to the program,
     /// as the host did until 0.8.0. See `on_copydata` for why the host answers yes; the counter `set_versions` of two runs, one
@@ -62,11 +63,24 @@ pub struct Core {
     clock: Box<dyn Clock>,
     /// Log lines still allowed for requests about icons the host never saw ([`UNKNOWN_LINES`] at the start).
     unknown_lines_left: AtomicU32,
+    /// See [`TIMEOUT_LINES`].
+    timeout_lines_left: AtomicU32,
+    /// Answers the taskbar's own questions of `SHAppBarMessage` when there is no Explorer to pass them to (shell mode, issue 4468).
+    /// Given by the window code ([`Core::set_appbar_server`]); the tests give none, so they never read this PC's screen.
+    appbar: std::sync::OnceLock<Box<dyn super::appbar_server::AppBarServer + Send + Sync>>,
+    /// Balloons asked for while there was no Explorer to show them, and when (issue 5856). See [`Core::end_unshown_balloons`].
+    unshown_balloons: parking_lot::Mutex<Vec<(IconId, u64)>>,
 }
+
+/// How long after an unshown balloon its owner is told that it timed out: what Windows shows one for by default.
+pub const UNSHOWN_BALLOON_MS: u64 = 5_000;
 
 /// How many requests about unknown icons are described in the log in one run: enough to name every owner of a first run (it counted
 /// 7), few enough that a program that keeps deleting an icon it never added cannot fill the log.
 pub const UNKNOWN_LINES: u32 = 40;
+
+/// How many messages Explorer did not take in time are named in the log per run.
+const TIMEOUT_LINES: u32 = 20;
 
 /// What the own step (step 3) says about an icon request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,11 +89,18 @@ struct Own {
     answer: bool,
     /// The request was an add and the icon was new to the model.
     new_icon: bool,
+    /// The icon the request stored a balloon for.
+    balloon: Option<IconId>,
 }
 
 impl Core {
     pub fn new(shared: Arc<Shared>, cfg: CoreConfig, relay: Box<dyn Relay>, pixels: Box<dyn IconPixels>, owners: Arc<dyn OwnerSend>, clock: Box<dyn Clock>) -> Core {
-        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES) }
+        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES), timeout_lines_left: AtomicU32::new(TIMEOUT_LINES), appbar: std::sync::OnceLock::new(), unshown_balloons: Default::default() }
+    }
+
+    /// See the `appbar` field. Set once, before the window exists.
+    pub fn set_appbar_server(&self, server: Box<dyn super::appbar_server::AppBarServer + Send + Sync>) {
+        let _ = self.appbar.set(server);
     }
 
     pub fn config(&self) -> CoreConfig {
@@ -109,7 +130,10 @@ impl Core {
             Relayed::Done(outcome) => {
                 match outcome {
                     Outcome::Delivered(_) | Outcome::Posted => bump(&c.forwarded),
-                    Outcome::TimedOut => bump(&c.forward_timed_out),
+                    Outcome::TimedOut => {
+                        bump(&c.forward_timed_out);
+                        self.say_timed_out(dw_data, raw.wparam as isize);
+                    }
                     Outcome::TargetGone => bump(&c.forward_target_gone),
                 }
                 // (only an answer from Explorer is a verdict; a timeout or a vanished window says nothing about the request)
@@ -124,7 +148,24 @@ impl Core {
             }
         };
         // Step 3: our own handling. The sender is still waiting for our return, so its picture is still there.
-        let own = self.guarded(|| self.own_step(early_parse.unwrap_or_else(|| parse_copydata(dw_data, bytes)), verdict)).flatten();
+        let parsed = early_parse.unwrap_or_else(|| parse_copydata(dw_data, bytes));
+        // (shell mode: nobody else can tell a program where the taskbar is; issue 4468)
+        let served = match (&relayed, &parsed) {
+            (Relayed::NoTarget, Ok(TrayRequest::AppBar(req))) if !self.cfg.log_only => match self.appbar.get() {
+                Some(server) => self.guarded(|| super::appbar_server::answer(server.as_ref(), req)).flatten(),
+                None => None,
+            },
+            _ => None,
+        };
+        let own = self.guarded(|| self.own_step(parsed, verdict)).flatten();
+        if matches!(relayed, Relayed::NoTarget)
+            && let Some(id) = own.and_then(|o| o.balloon)
+        {
+            let now = self.clock.now_ms();
+            let mut list = self.unshown_balloons.lock();
+            list.retain(|(i, _)| *i != id);
+            list.push((id, now));
+        }
         match relayed {
             // The one answer of Explorer's that is not passed back: its NO to an add of an icon it already has, when that icon is
             // NEW to us. The start broadcast makes every running program add its icon again; for the program that add is the first
@@ -133,8 +174,21 @@ impl Core {
             // unknown here, the icon got the messages of version 0, and its menu never opened (issue 22). Told "yes", the program
             // goes on to `NIM_SETVERSION`, which Explorer accepts for the icon it holds, and both lists agree.
             Relayed::Done(Outcome::Delivered(0)) if own.is_some_and(|o| o.new_icon) && !self.cfg.answer_first_add_as_explorer => 1,
+            // A forward that did not wait (a message delivered while this thread already waited for Explorer) has no answer
+            // from Explorer: the sender gets what a tray of our own would say, as if there were no Explorer at all.
+            Relayed::Done(Outcome::Posted) => isize::from(own.is_some_and(|o| o.answer)),
             Relayed::Done(outcome) => reply_for(outcome),
-            Relayed::NoTarget => isize::from(own.is_some_and(|o| o.answer)),
+            Relayed::NoTarget => served.unwrap_or_else(|| isize::from(own.is_some_and(|o| o.answer))),
+        }
+    }
+
+    /// Says what kind of message Explorer did not take in time, and whether it was Explorer's own, a few times per run: the taskbar
+    /// stood still meanwhile, and only that tells why (issue 2195).
+    fn say_timed_out(&self, dw_data: usize, sender: isize) {
+        if self.timeout_lines_left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            // (only whose it is, never which program: a user's log names no programs)
+            let shells_own = self.owners.owner_pid(sender).and_then(|pid| self.owners.owner_exe(pid)).is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"));
+            log::warn!("tray host: Explorer did not take a message in time (kind {dw_data}, its own: {shells_own})");
         }
     }
 
@@ -183,6 +237,30 @@ impl Core {
         clicks::deliver(&self.shared, &*self.owners, req)
     }
 
+    /// With no Explorer nothing shows a balloon, so nothing tells its owner that it is over, and a program that waits for that never
+    /// finishes (issue 5856: the "Safe to Remove Hardware" helper of `hotplug.dll` stayed running with its tray icon after every
+    /// eject). The owner is told the balloon timed out. Returns how many were told. Called from the host's tick.
+    pub fn end_unshown_balloons(&self) -> usize {
+        self.end_balloons_due(self.clock.now_ms())
+    }
+
+    fn end_balloons_due(&self, now_ms: u64) -> usize {
+        let mut due = Vec::new();
+        self.unshown_balloons.lock().retain(|(id, at)| {
+            let over = now_ms.saturating_sub(*at) >= UNSHOWN_BALLOON_MS;
+            if over {
+                due.push(*id);
+            }
+            !over
+        });
+        // (sent with no lock held; an icon that is gone by now is `UnknownIcon`, which is nothing)
+        for id in &due {
+            let req = ClickRequest { id: *id, event: HostEvent::BalloonTimedOut, cursor: Default::default(), icon_top_left: Default::default(), opts: Default::default() };
+            clicks::deliver(&self.shared, &*self.owners, &req);
+        }
+        due.len()
+    }
+
     /// Drops the icons whose owners are gone. Returns how many.
     pub fn sweep(&self) -> usize {
         if self.cfg.log_only {
@@ -210,7 +288,7 @@ impl Core {
                 if verdict == Some(false) {
                     bump(&c.explorer_refused);
                 }
-                Some(if self.cfg.log_only { Own { answer: self.count_step(&req), new_icon: false } } else { self.model_step(&req, verdict) })
+                Some(if self.cfg.log_only { Own { answer: self.count_step(&req), new_icon: false, balloon: None } } else { self.model_step(&req, verdict) })
             }
             Ok(TrayRequest::IconRect(_)) => {
                 // (not answered here: no packing is set, the icon is unknown to the interface, or the rectangle does not fit)
@@ -286,14 +364,18 @@ impl Core {
         if matches!(out.note, ApplyNote::ModifyUnknown | ApplyNote::DeleteUnknown | ApplyNote::VersionRefused) {
             self.say_unknown(req, verdict);
         }
-        if out.events.iter().any(|e| matches!(e, super::model::TrayEvent::Balloon(_))) {
+        let balloon = out.events.iter().find_map(|e| match e {
+            super::model::TrayEvent::Balloon(id) => Some(*id),
+            _ => None,
+        });
+        if balloon.is_some() {
             bump(&self.shared.counters.balloons);
         }
         let new_icon = req.message == Nim::Add && out.note == ApplyNote::Added;
         if new_icon && verdict == Some(false) {
             bump(&self.shared.counters.first_add_refused);
         }
-        Own { answer: out.answer, new_icon }
+        Own { answer: out.answer, new_icon, balloon }
     }
 
     /// One log line for a request about an icon the host never saw added, so that a run says WHOSE icons are missing (the counters
@@ -362,7 +444,7 @@ impl Core {
         let part = q.part()?;
         let rect = {
             let st = self.shared.state.lock();
-            st.model.find_query(&q.key()).and_then(|i| st.rects.get(&i.id).copied())
+            st.model.find_query(&q.key()).and_then(|i| st.rects.get(&i.id).copied().or(st.fallback_rect))
         };
         let v = pack_reply(packing, part, rect?)?;
         bump(&self.shared.counters.rect_answered);
@@ -409,6 +491,23 @@ mod tests {
         let mut d = data(hwnd, uid, flags);
         d.icon = hicon;
         block(&req(m, d))
+    }
+
+    #[test]
+    fn a_balloon_nobody_can_show_times_out_and_one_explorer_shows_does_not() {
+        let mut d = data(1, 1, nif::MESSAGE | nif::INFO);
+        d.info = "safe to remove".into();
+        let b = block(&req(Nim::Add, d));
+        for target in [None, Some(200)] {
+            let r = rig(target, CoreConfig::default());
+            r.owners.add_window(1, 50);
+            r.core.on_copydata(DW_NOTIFY_ICON, &b, raw());
+            assert_eq!(r.core.end_balloons_due(UNSHOWN_BALLOON_MS - 1), 0, "not before its time");
+            let due = usize::from(target.is_none());
+            assert_eq!(r.core.end_balloons_due(UNSHOWN_BALLOON_MS), due);
+            assert_eq!(r.owners.sent().iter().any(|s| s.1 == 0x8005), target.is_none());
+            assert_eq!(r.core.end_balloons_due(2 * UNSHOWN_BALLOON_MS), 0, "told once");
+        }
     }
 
     #[test]
@@ -600,6 +699,18 @@ mod tests {
             r.core.on_copydata(DW_NOTIFY_ICON, &block(&req(Nim::Modify, d)), raw());
             assert_eq!(r.core.shared.snapshot().icons[0].tip, "later", "{o:?}");
         }
+    }
+
+    #[test]
+    fn a_message_passed_on_without_waiting_is_answered_by_the_model() {
+        // A nested relay passes the message on without waiting (relay.rs), so Explorer's answer never comes back.
+        let r = rig(Some(200), CoreConfig::default());
+        r.relay.set_outcome(Outcome::Posted);
+        let add = icon_block(Nim::Add, 1, 1, nif::MESSAGE, 0);
+        assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &add, raw()), 1, "a new icon: the add worked at this tray");
+        assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &add, raw()), 0, "the same icon again");
+        assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &icon_block(Nim::Modify, 1, 1, nif::TIP, 0), raw()), 1);
+        assert_eq!(r.core.on_copydata(DW_NOTIFY_ICON, &icon_block(Nim::Modify, 9, 9, nif::TIP, 0), raw()), 0);
     }
 
     #[test]
@@ -880,6 +991,18 @@ mod tests {
         let (shared, _rx) = Shared::new();
         let r2 = Core::new(Arc::new(shared), CoreConfig { rect_packing: Some(RectPacking::Axes), ..Default::default() }, Box::new(FakeRelay::new(None, Outcome::Posted)), Box::new(FakePixels::new()), Arc::new(FakeOwners::new()), Box::new(ManualClock::default()));
         assert_eq!(r2.on_copydata(DW_ICON_RECT, &rect_query(0x10, 3, 1), raw()), 0, "no icon, nobody else: 0");
+    }
+
+    #[test]
+    fn a_new_icon_not_drawn_yet_is_answered_with_the_fallback_place() {
+        let r = rig(None, CoreConfig { rect_packing: Some(RectPacking::OriginSize), ..Default::default() });
+        r.core.shared.set_fallback_rect(Some(Rect { left: 1626, top: 1041, right: 1649, bottom: 1064 }));
+        r.core.on_copydata(DW_NOTIFY_ICON, &icon_block(Nim::Add, 0x10, 3, nif::MESSAGE, 0), raw());
+        let second = r.core.on_copydata(DW_ICON_RECT, &rect_query(0x10, 3, 2), raw());
+        let first = r.core.on_copydata(DW_ICON_RECT, &rect_query(0x10, 3, 1), raw());
+        let rc = crate::tray_wire::rect::unpack_replies(RectPacking::OriginSize, first as u32, second as u32);
+        assert_eq!(rc, Rect { left: 1626, top: 1041, right: 1649, bottom: 1064 });
+        assert_eq!(r.core.on_copydata(DW_ICON_RECT, &rect_query(0x99, 3, 1), raw()), 0, "an icon the tray does not hold gets no place");
     }
 
     #[test]

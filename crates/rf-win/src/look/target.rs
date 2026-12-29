@@ -132,6 +132,8 @@ pub enum ExplorerPlace {
     NotReady,
     /// A place that is no file-system folder (This PC, Control Panel, a library's root): not for rustyfiles.
     Elsewhere,
+    /// Windows Explorer's Home / Quick Access page.
+    Home,
     /// A file-system folder, and the item selected in it.
     Folder(crate::explorer_catch::Caught),
 }
@@ -150,15 +152,79 @@ pub fn explorer_place_now(hwnd: isize) -> ExplorerPlace {
         Some((view, pidl))
     };
     let Some((view, pidl)) = read() else { return ExplorerPlace::NotReady };
-    let name = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) };
-    unsafe { CoTaskMemFree(Some(pidl as *const _)) };
-    let Ok(name) = name else { return ExplorerPlace::Elsewhere };
-    let folder = unsafe { name.to_string() }.ok();
-    unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
-    match folder.filter(|s| !s.is_empty()) {
-        Some(f) => ExplorerPlace::Folder(crate::explorer_catch::Caught { folder: PathBuf::from(f), selected: first_selected(&view) }),
-        None => ExplorerPlace::Elsewhere,
+    let fs_name = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) }.ok().and_then(|p| {
+        let s = unsafe { p.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+        s.filter(|s| !s.is_empty())
+    });
+    if let Some(f) = fs_name {
+        unsafe { CoTaskMemFree(Some(pidl as *const _)) };
+        return ExplorerPlace::Folder(crate::explorer_catch::Caught { folder: PathBuf::from(f), selected: first_selected(&view) });
     }
+    let parsing = unsafe { SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING) }.ok().and_then(|p| {
+        let s = unsafe { p.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+        s
+    });
+    unsafe { CoTaskMemFree(Some(pidl as *const _)) };
+    if parsing.as_deref().is_some_and(is_explorer_home_parsing) {
+        ExplorerPlace::Home
+    } else {
+        ExplorerPlace::Elsewhere
+    }
+}
+
+fn is_explorer_home_parsing(s: &str) -> bool {
+    let s = s.trim().trim_end_matches('\\');
+    s.eq_ignore_ascii_case("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}")
+        || s.eq_ignore_ascii_case("::{679f85cb-0220-4080-b29b-5540cc05aab6}")
+}
+
+/// The folder a new item goes to while the window `hwnd` is the one in front: the user's desktop, or what an Explorer window shows. None
+/// for a place that is no folder on a disk (This PC, the inside of a zip). Asks the shell: run off the UI thread.
+pub fn folder_of(kind: TargetKind, hwnd: isize) -> Option<PathBuf> {
+    match kind {
+        TargetKind::Desktop => crate::desktop::items::user_desktop_dir(),
+        TargetKind::Explorer => {
+            crate::shell::ensure_com();
+            explorer_place(hwnd).map(|c| c.folder)
+        }
+        _ => None,
+    }
+    .filter(|f| f.is_dir())
+}
+
+/// File-system folders currently open in Windows File Explorer windows / tabs (deduplicated).
+/// Blocking COM call: run off the UI thread.
+pub fn open_explorer_folders() -> Vec<PathBuf> {
+    use windows::Win32::UI::Shell::{IFolderView, IPersistFolder2, SHGetNameFromIDList};
+    crate::shell::ensure_com();
+    let Ok(windows) = (unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) }) else {
+        return Vec::new();
+    };
+    let Ok(count) = (unsafe { windows.Count() }) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for i in 0..count {
+        let Ok(disp) = (unsafe { windows.Item(&VARIANT::from(i)) }) else { continue };
+        let Some(browser) = browser_of(&disp) else { continue };
+        let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else { continue };
+        let Ok(fv) = view.cast::<IFolderView>() else { continue };
+        let Ok(pf) = (unsafe { fv.GetFolder::<IPersistFolder2>() }) else { continue };
+        let Ok(pidl) = (unsafe { pf.GetCurFolder() }) else { continue };
+        let name = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) };
+        unsafe { CoTaskMemFree(Some(pidl as *const _)) };
+        let Ok(name) = name else { continue };
+        let folder = unsafe { name.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
+        let Some(f) = folder.filter(|s| !s.is_empty()) else { continue };
+        let p = PathBuf::from(f);
+        if !out.iter().any(|o| o.as_os_str().eq_ignore_ascii_case(p.as_os_str())) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// The first selected item of a shell view, as a path.

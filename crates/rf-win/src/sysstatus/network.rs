@@ -1,7 +1,7 @@
 //! The network: Ethernet, Wi-Fi (its name and bars) or not connected. WinRT `NetworkInformation`, which works for a program with no
 //! package identity (checked on this build) and needs no location consent for what is read here: the connection profile, its
-//! connectivity level, its adapter type and, for Wi-Fi, `GetConnectedSsid` and `GetSignalBars` (no scan: the scanning calls are the
-//! ones Windows gates behind the user's location consent, and none is made).
+//! connectivity level, its adapter type and, for Wi-Fi, `GetConnectedSsid` and the adapter's link quality (Native Wifi, no scan),
+//! falling back to `GetSignalBars`.
 //!
 //! EVENTS. `NetworkStatusChanged` says a connection came, went or changed its level. It does NOT say that a Wi-Fi signal got stronger
 //! or weaker, so the bars on screen can lag behind the air: [`refresh`] reads again, and the panel calls it when it opens and every
@@ -52,7 +52,25 @@ pub enum Reach {
     None,
     /// The local network only (no internet).
     Local,
+    /// A network that wants a sign-in on its own web page first (a train's, a hotel's, a café's): Windows' "constrained" level,
+    /// which it gives exactly for such a portal. Not the internet yet.
+    SignIn,
     Internet,
+}
+
+/// Where the browser is sent to reach a network's sign-in page: Windows' own address for this (what its "Open browser" opens). A
+/// network that wants a sign-in answers any plain web address with its page, and this one is plain HTTP so that it can.
+pub const SIGN_IN_PAGE: &str = "http://www.msftconnecttest.com/redirect";
+
+/// How far a connection reaches, from Windows' level for it.
+pub fn reach_of(level: NetworkConnectivityLevel) -> Reach {
+    match level {
+        NetworkConnectivityLevel::LocalAccess => Reach::Local,
+        // (this was read as the internet: on a train's Wi-Fi the panel said "Connected" and showed no way to the sign-in page)
+        NetworkConnectivityLevel::ConstrainedInternetAccess => Reach::SignIn,
+        NetworkConnectivityLevel::InternetAccess => Reach::Internet,
+        _ => Reach::None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -86,7 +104,10 @@ pub enum DnsOwner {
     Other,
 }
 
-/// The public name servers people set by hand, by their operators.
+/// The public name servers people set by hand, by their operators. The addresses added on 2026-12-08 were each read on the operator's
+/// own page (Cloudflare, Google, Quad9, AdGuard, Yandex, Control D, CleanBrowsing, DNS.SB, DNS4EU, Quad101, AliDNS, DNSPod, Comodo, CIRA);
+/// Mullvad's public DNS ended on 2026-11-02 and is not here. Internet providers' own servers are mostly handed out by the modem and not
+/// published, so they are not listed (Türk Telekom's, NextDNS's and OpenDNS's IPv6 were here before and stay).
 pub fn known_resolver(ip: &std::net::IpAddr) -> Option<&'static str> {
     use std::net::IpAddr;
     match ip {
@@ -95,19 +116,35 @@ pub fn known_resolver(ip: &std::net::IpAddr) -> Option<&'static str> {
             [8, 8, 8, 8] | [8, 8, 4, 4] => Some("Google"),
             [9, 9, 9, 9..=11] | [149, 112, 112, 9..=11] | [149, 112, 112, 112] => Some("Quad9"),
             [208, 67, 222, 222 | 123] | [208, 67, 220, 220 | 123] => Some("OpenDNS"),
-            [94, 140, 14, 14..=15] | [94, 140, 15, 15..=16] => Some("AdGuard"),
+            [94, 140, 14, 14 | 15 | 140 | 141] | [94, 140, 15, 15 | 16] => Some("AdGuard"),
             [77, 88, 8, 1 | 8 | 2 | 88 | 3 | 7] => Some("Yandex"),
             [45, 90, 28 | 30, _] => Some("NextDNS"),
             [76, 76, 2 | 10, _] => Some("Control D"),
+            [185, 228, 168, 168 | 10 | 9] | [185, 228, 169, 168 | 11 | 9] => Some("CleanBrowsing"),
+            [185, 222, 222, 222] | [45, 11, 45, 11] => Some("DNS.SB"),
+            [86, 54, 11, 1 | 201 | 12 | 212 | 13 | 213 | 11 | 211 | 100 | 200] => Some("DNS4EU"),
+            [101, 101, 101, 101] | [101, 102, 103, 104] => Some("Quad101"),
+            [223, 5, 5, 5] | [223, 6, 6, 6] => Some("AliDNS"),
+            [119, 29, 29, 29] => Some("DNSPod"),
+            [8, 26, 56, 26] | [8, 20, 247, 20] => Some("Comodo"),
+            [149, 112, 121 | 122, 10 | 20 | 30] => Some("CIRA Canadian Shield"),
             [195, 175, 39, 39 | 40 | 49 | 50] => Some("Türk Telekom"),
             _ => None,
         },
         IpAddr::V6(v6) => match v6.segments() {
             [0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111 | 0x1001 | 0x1112 | 0x1002 | 0x1113 | 0x1003] => Some("Cloudflare"),
             [0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888 | 0x8844] => Some("Google"),
-            [0x2620, 0xfe, 0, 0, 0, 0, 0, 0xfe | 0x9 | 0x10 | 0x11] => Some("Quad9"),
+            [0x2620, 0xfe, 0, 0, 0, 0, 0, 0xfe | 0x9 | 0x10 | 0x11] | [0x2620, 0xfe, 0, 0, 0, 0, 0xfe, 0x10 | 0x11] => Some("Quad9"),
             [0x2620, 0x119, 0x35 | 0x53, 0, 0, 0, 0, 0x35 | 0x53] => Some("OpenDNS"),
-            [0x2a10, 0x50c0, 0, 0, 0, 0, 0xad1 | 0xad2, 0xff] => Some("AdGuard"),
+            [0x2a10, 0x50c0, 0, 0, 0, 0, 0xad1 | 0xad2 | 0x1 | 0x2 | 0xbad1 | 0xbad2, 0xff] => Some("AdGuard"),
+            [0x2a02, 0x6b8, 0, 0 | 1, 0, 0, 0xfeed, 0xff | 0xbad | 0xa11] => Some("Yandex"),
+            [0x2606, 0x1a40, 0 | 1, 0, 0, 0, 0, 0..=5] => Some("Control D"),
+            [0x2a0d, 0x2a00, 1 | 2, 0, 0, 0, 0, 0..=2] => Some("CleanBrowsing"),
+            [0x2a09 | 0x2a11, 0, 0, 0, 0, 0, 0, 0] => Some("DNS.SB"),
+            [0x2a13, 0x1001, 0, 0, 0x86, 0x54, 0x11, 0x1 | 0x201 | 0x12 | 0x212 | 0x13 | 0x213 | 0x11 | 0x211 | 0x100 | 0x200] => Some("DNS4EU"),
+            [0x2001, 0xde4, 0, 0, 0, 0, 0, 0x101 | 0x102] => Some("Quad101"),
+            [0x2400, 0x3200, 0 | 0xbaba, 0, 0, 0, 0, 1] => Some("AliDNS"),
+            [0x2620, 0x10a, 0x80bb | 0x80bc, 0, 0, 0, 0, 0x10 | 0x20 | 0x30] => Some("CIRA Canadian Shield"),
             _ => None,
         },
     }
@@ -154,6 +191,8 @@ pub enum NetworkGlyph {
     WiFi(u8),
     /// Connected through something else.
     Other,
+    /// Connected, but the connection reaches the local network only (issue 1325).
+    NoInternet,
 }
 
 pub fn glyph(s: &NetworkSnapshot) -> NetworkGlyph {
@@ -162,6 +201,7 @@ pub fn glyph(s: &NetworkSnapshot) -> NetworkGlyph {
     }
     match &s.link {
         Link::Disconnected => NetworkGlyph::Off,
+        _ if matches!(s.reach, Reach::Local | Reach::SignIn) => NetworkGlyph::NoInternet,
         Link::Ethernet => NetworkGlyph::Ethernet,
         Link::WiFi { bars, .. } => NetworkGlyph::WiFi(wifi_steps(*bars)),
         Link::Cellular | Link::Other => NetworkGlyph::Other,
@@ -187,6 +227,14 @@ pub fn link_of_iana(iana: u32) -> &'static str {
         243 | 244 => "cellular",
         _ => "other",
     }
+}
+
+/// The real link in a list of connection profiles (each with whether it reaches the internet): Ethernet or Wi-Fi,
+/// never a tunnel and never one that reaches nothing. A link that reaches the internet stands first, so a tunnel on
+/// Wi-Fi is not read as the idle cable beside it. It is the link a tunnel profile stands on (issue 3891).
+pub fn physical_at(links: &[(Link, bool)]) -> Option<usize> {
+    let real = |l: &Link| matches!(l, Link::Ethernet | Link::WiFi { .. });
+    links.iter().position(|(l, internet)| *internet && real(l)).or_else(|| links.iter().position(|(l, _)| real(l)))
 }
 
 // ------------------------------------------------------------------ the thread
@@ -283,13 +331,35 @@ fn read() -> NetworkSnapshot {
     if level == NetworkConnectivityLevel::None {
         return NetworkSnapshot { available: true, ..Default::default() };
     }
-    let reach = if level == NetworkConnectivityLevel::LocalAccess { Reach::Local } else { Reach::Internet };
+    let reach = reach_of(level);
     let route = profile.NetworkAdapter().and_then(|a| a.NetworkAdapterId()).map(|id| route_of(&adapter_name(&id))).unwrap_or_default();
-    NetworkSnapshot { available: true, link: link_of(&profile), reach, address: address_of(&profile), gateway: route.0, dns: route.1, speed_mbps: route.2 }
+    let mut link = link_of(&profile);
+    let mut speed_mbps = route.2;
+    if link == Link::Other {
+        // A tunnel (issue 3891: Cloudflare One) sits on a real link: the tile stands for that link, and the tunnel
+        // adapter's nominal speed (100 Gbps) is not the speed of the link under it. The gateway and the name
+        // servers stay the tunnel profile's own.
+        if let Ok(profiles) = NetworkInformation::GetConnectionProfiles() {
+            let profiles: Vec<ConnectionProfile> = profiles.into_iter().collect();
+            let links: Vec<(Link, bool)> = profiles
+                .iter()
+                .map(|p| {
+                    let level = level_of(p);
+                    let link = if level == NetworkConnectivityLevel::None { Link::Disconnected } else { link_of(p) };
+                    (link, level != NetworkConnectivityLevel::None && level != NetworkConnectivityLevel::LocalAccess)
+                })
+                .collect();
+            if let Some(at) = physical_at(&links) {
+                link = links[at].0.clone();
+                speed_mbps = profiles[at].NetworkAdapter().and_then(|a| a.NetworkAdapterId()).map(|id| route_of(&adapter_name(&id)).2).unwrap_or_default();
+            }
+        }
+    }
+    NetworkSnapshot { available: true, link, reach, address: address_of(&profile), gateway: route.0, dns: route.1, speed_mbps }
 }
 
 /// An address of Windows' table of adapters as text.
-unsafe fn ip_of(a: &SOCKET_ADDRESS) -> Option<std::net::IpAddr> {
+pub(crate) unsafe fn ip_of(a: &SOCKET_ADDRESS) -> Option<std::net::IpAddr> {
     unsafe {
         let sa = a.lpSockaddr.as_ref()?;
         if sa.sa_family == AF_INET && a.iSockaddrLength as usize >= size_of::<SOCKADDR_IN>() {
@@ -374,7 +444,20 @@ fn level_of(p: &ConnectionProfile) -> NetworkConnectivityLevel {
     p.GetNetworkConnectivityLevel().unwrap_or(NetworkConnectivityLevel::None)
 }
 
+/// GetSignalBars can say four even at 95%. Use the same scale as the Wi-Fi list when the adapter gives a percentage.
+fn wifi_bars(quality: Option<u32>, profile_bars: impl FnOnce() -> Option<u8>) -> u8 {
+    match quality {
+        Some(q @ 0..=100) => super::wifi::bars_of_quality(q),
+        _ => profile_bars().unwrap_or(0).min(5),
+    }
+}
+
 fn link_of(p: &ConnectionProfile) -> Link {
+    let wifi = |name| {
+        let quality = p.NetworkAdapter().and_then(|a| a.NetworkAdapterId()).ok().and_then(|id| super::wifi::link_quality(&id));
+        let bars = wifi_bars(quality, || p.GetSignalBars().ok()?.Value().ok());
+        Link::WiFi { name, bars }
+    };
     if p.IsWlanConnectionProfile().unwrap_or(false) {
         let name = p
             .WlanConnectionProfileDetails()
@@ -384,8 +467,7 @@ fn link_of(p: &ConnectionProfile) -> Link {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| p.ProfileName().ok().map(|s| s.to_string()))
             .unwrap_or_default();
-        let bars = p.GetSignalBars().ok().and_then(|r| r.Value().ok()).unwrap_or(0).min(5);
-        return Link::WiFi { name, bars };
+        return wifi(name);
     }
     if p.IsWwanConnectionProfile().unwrap_or(false) {
         return Link::Cellular;
@@ -393,7 +475,7 @@ fn link_of(p: &ConnectionProfile) -> Link {
     let iana = p.NetworkAdapter().and_then(|a| a.IanaInterfaceType()).unwrap_or(0);
     match link_of_iana(iana) {
         "ethernet" => Link::Ethernet,
-        "wifi" => Link::WiFi { name: p.ProfileName().map(|s| s.to_string()).unwrap_or_default(), bars: 0 },
+        "wifi" => wifi(p.ProfileName().map(|s| s.to_string()).unwrap_or_default()),
         "cellular" => Link::Cellular,
         _ => Link::Other,
     }
@@ -402,6 +484,33 @@ fn link_of(p: &ConnectionProfile) -> Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Addresses as each operator's own page gives them (2026-12-08), and two that belong to no one listed.
+    #[test]
+    fn known_resolvers_by_their_published_addresses() {
+        let name = |s: &str| known_resolver(&s.parse().unwrap());
+        assert_eq!(name("94.140.14.140"), Some("AdGuard"));
+        assert_eq!(name("2a10:50c0::bad1:ff"), Some("AdGuard"));
+        assert_eq!(name("2a02:6b8:0:1::feed:a11"), Some("Yandex"));
+        assert_eq!(name("2620:fe::fe:11"), Some("Quad9"));
+        assert_eq!(name("2606:1a40:1::2"), Some("Control D"));
+        assert_eq!(name("185.228.169.11"), Some("CleanBrowsing"));
+        assert_eq!(name("2a0d:2a00:2::1"), Some("CleanBrowsing"));
+        assert_eq!(name("45.11.45.11"), Some("DNS.SB"));
+        assert_eq!(name("2a11::"), Some("DNS.SB"));
+        assert_eq!(name("86.54.11.213"), Some("DNS4EU"));
+        assert_eq!(name("2a13:1001::86:54:11:201"), Some("DNS4EU"));
+        assert_eq!(name("101.102.103.104"), Some("Quad101"));
+        assert_eq!(name("2001:de4::102"), Some("Quad101"));
+        assert_eq!(name("223.6.6.6"), Some("AliDNS"));
+        assert_eq!(name("2400:3200:baba::1"), Some("AliDNS"));
+        assert_eq!(name("119.29.29.29"), Some("DNSPod"));
+        assert_eq!(name("8.20.247.20"), Some("Comodo"));
+        assert_eq!(name("149.112.122.30"), Some("CIRA Canadian Shield"));
+        assert_eq!(name("2620:10a:80bc::20"), Some("CIRA Canadian Shield"));
+        assert_eq!(name("192.168.1.1"), None);
+        assert_eq!(name("2a10:50c0::ad3:ff"), None);
+    }
 
     fn snap(link: Link) -> NetworkSnapshot {
         NetworkSnapshot { available: true, link, reach: Reach::Internet, ..Default::default() }
@@ -468,6 +577,36 @@ mod tests {
         assert_eq!(glyph(&snap(Link::WiFi { name: "x".into(), bars: 0 })), NetworkGlyph::WiFi(0));
         assert_eq!(glyph(&snap(Link::Cellular)), NetworkGlyph::Other);
         assert_eq!(glyph(&snap(Link::Other)), NetworkGlyph::Other);
+        // issue 1325: connected, but Windows says the connection reaches the local network only: the symbol says so, as Windows'
+        // own does (the network panel already wrote "No internet", the island's symbol did not change)
+        let local = |link| NetworkSnapshot { reach: Reach::Local, ..snap(link) };
+        assert_eq!(glyph(&local(Link::WiFi { name: "x".into(), bars: 5 })), NetworkGlyph::NoInternet);
+        assert_eq!(glyph(&local(Link::Ethernet)), NetworkGlyph::NoInternet);
+        assert_eq!(glyph(&local(Link::Disconnected)), NetworkGlyph::Off);
+        // a network that wants a sign-in first has no internet yet either
+        let sign_in = NetworkSnapshot { reach: Reach::SignIn, ..snap(Link::WiFi { name: "Train".into(), bars: 4 }) };
+        assert_eq!(glyph(&sign_in), NetworkGlyph::NoInternet);
+    }
+
+    #[test]
+    fn windows_levels_become_how_far_the_connection_reaches() {
+        assert_eq!(reach_of(NetworkConnectivityLevel::None), Reach::None);
+        assert_eq!(reach_of(NetworkConnectivityLevel::LocalAccess), Reach::Local);
+        // a train's or a hotel's Wi-Fi before its sign-in page: not "connected"
+        assert_eq!(reach_of(NetworkConnectivityLevel::ConstrainedInternetAccess), Reach::SignIn);
+        assert_eq!(reach_of(NetworkConnectivityLevel::InternetAccess), Reach::Internet);
+        assert!(SIGN_IN_PAGE.starts_with("http://"), "a portal can only answer a plain address");
+    }
+
+    #[test]
+    fn the_dock_uses_the_wifi_lists_scale_for_the_active_link() {
+        for (quality, step) in [(0, 0), (1, 1), (40, 1), (41, 2), (80, 2), (81, 3), (95, 3), (100, 3)] {
+            let bars = wifi_bars(Some(quality), || Some(4));
+            assert_eq!(glyph(&snap(Link::WiFi { name: "x".into(), bars })), NetworkGlyph::WiFi(step), "{quality}%");
+        }
+        assert_eq!(wifi_bars(None, || Some(4)), 4);
+        assert_eq!(wifi_bars(Some(101), || Some(2)), 2);
+        assert_eq!(wifi_bars(None, || None), 0);
     }
 
     #[test]
@@ -485,5 +624,18 @@ mod tests {
         assert_eq!(link_of_iana(131), "other");
         assert_eq!(link_of_iana(53), "other");
         assert_eq!(link_of_iana(0), "other");
+    }
+
+    #[test]
+    fn a_tunnel_stands_on_the_first_real_link() {
+        // issue 3891: the internet profile is the tunnel, the Ethernet profile under it is the link the tile stands for
+        assert_eq!(physical_at(&[(Link::Other, true), (Link::Ethernet, true)]), Some(1));
+        assert_eq!(physical_at(&[(Link::Other, true), (Link::WiFi { name: "x".into(), bars: 4 }, true)]), Some(1));
+        assert_eq!(physical_at(&[(Link::Disconnected, false), (Link::Ethernet, false)]), Some(1));
+        // a cable that only reaches the local network does not stand in for the Wi-Fi the tunnel rides on
+        assert_eq!(physical_at(&[(Link::Ethernet, false), (Link::WiFi { name: "x".into(), bars: 4 }, true)]), Some(1));
+        assert_eq!(physical_at(&[(Link::Other, true)]), None);
+        assert_eq!(physical_at(&[(Link::Other, true), (Link::Cellular, true)]), None);
+        assert_eq!(physical_at(&[]), None);
     }
 }

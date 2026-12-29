@@ -15,10 +15,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::island;
-use rf_win::dock::layout::Rect;
+use rf_win::dock::layout::{DockEdge, Rect};
 use rf_win::dock::panel as geo;
+use rf_win::dock::preview;
 use rf_win::dock::tray_tip::{self as rules, TipInput, TipMachine, TipOutput};
 
 use super::backdrop::IslandGlass;
@@ -214,7 +216,7 @@ fn ensure_window(island_glass: &Rc<RefCell<IslandGlass>>, cx: &mut App) -> Optio
     let (scale, _, glass) = popup_win::anchor_basis(cx)?;
     let display = cx.primary_display().map(|d| d.id());
     let isl = island_glass.clone();
-    let initial = rules::size("");
+    let initial = rules::size(0.0, 1);
     let handle = popup_win::open_hidden(initial, display, glass, scale, on_window_close, move |_, _| TipView::new(isl), cx)?;
     let hwnd = handle
         .update(cx, |v, window, _| {
@@ -241,7 +243,8 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
         return;
     }
     let Some(anchor) = h.anchor.clone().filter(|a| a.key == key) else { return };
-    if host::is_fullscreen(cx) {
+    // (the island hears the pointer leave and come back when its menu opens over it, so a press alone does not keep the tip away)
+    if host::is_fullscreen(cx) || super::island_menu::is_open(cx) {
         dismiss(cx);
         return;
     }
@@ -251,9 +254,20 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
         log::warn!("tray: cannot make the tip window");
         return;
     };
-    let size = rules::size(&anchor.text);
-    let rect = if host::vertical(cx) && let Some(glass) = host::current_glass_rect_on(host::MonId::HOME, host::Kind::Right, cx).filter(|g| g.covers(&anchor.rect)) {
-        rf_win::dock::preview::beside_icon((anchor.rect.top + anchor.rect.bottom) / 2, glass.left, size, scale, host::size_on(host::MonId::HOME, cx), work)
+    // (measured in the tip window's own font, which is the one it is drawn in)
+    let font = host::dock_font(cx);
+    let (width, lines) = handle.update(cx, |_, window, _| measure(&anchor.text, font.as_deref(), window)).ok().flatten()
+        .unwrap_or_else(|| (rules::MAX_TEXT_W, anchor.text.lines().count().max(4)));
+    let size = rules::size(width, lines);
+    let edge = host::dock_edge(cx);
+    let rect = if edge != DockEdge::Bottom && let Some(glass) = host::current_glass_rect_on(host::MonId::HOME, host::Kind::Right, cx).filter(|g| g.covers(&anchor.rect)) {
+        let (x, y) = ((anchor.rect.left + anchor.rect.right) / 2, (anchor.rect.top + anchor.rect.bottom) / 2);
+        let dock = host::side_size_on(host::MonId::HOME, cx);
+        match edge {
+            DockEdge::Top => preview::below_icon(x, glass.bottom, size, scale, dock, work),
+            DockEdge::Left => preview::beside_icon_right(y, glass.right, size, scale, dock, work),
+            _ => preview::beside_icon(y, glass.left, size, scale, dock, work),
+        }
     } else {
         rules::rect((anchor.rect.left + anchor.rect.right) / 2, anchor.clear_top.min(anchor.rect.top), anchor.rect.bottom, size, scale, work)
     };
@@ -287,6 +301,29 @@ fn show_now(key: IconKey, started: Instant, cx: &mut App) {
     })
     .detach();
 }
+
+/// The tip's text as the tip window draws it (its font at 12 px): the widest line's width, logical px, and how many lines it takes when
+/// a line wider than [`rules::MAX_TEXT_W`] wraps there (`rules::size` makes the window's size from them).
+fn measure(text: &str, font: Option<&str>, window: &Window) -> Option<(f32, usize)> {
+    let text: SharedString = text.to_string().into();
+    let mut run = window.text_style().to_run(text.len());
+    if let Some(fam) = font {
+        run.font.family = fam.to_string().into();
+    }
+    match window.text_system().shape_text(text, px(TEXT_PX), &[run], Some(px(rules::MAX_TEXT_W)), None) {
+        Ok(lines) => Some((
+            lines.iter().map(|l| f32::from(l.width())).fold(0.0, f32::max),
+            lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum(),
+        )),
+        Err(e) => {
+            log::warn!("tray: the tip's text could not be measured: {e:#}");
+            None
+        }
+    }
+}
+
+/// The tip's text size, logical px.
+const TEXT_PX: f32 = 12.0;
 
 /// The tip is going off the screen (unless it was opened again meanwhile): the host forgets it and gives the window to hide.
 fn hide_begin(cx: &mut App) -> Option<(WindowHandle<TipView>, isize)> {
@@ -378,7 +415,7 @@ impl TipView {
 }
 
 impl Render for TipView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // hidden: nothing to build
         if !self.shown {
             return div().size_full().into_any_element();
@@ -386,14 +423,17 @@ impl Render for TipView {
         let (pal, _) = host::frame_palette(&self.island, window);
         let dark = pal.mix < 0.5;
         let fill = glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let lines = rules::lines_in_height(f32::from(window.viewport_size().height));
+        let font = host::dock_font(cx);
         div()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .bg(fill)
             .text_color(pal.text().hsla())
-            .text_size(px(12.))
+            .text_size(px(TEXT_PX))
             .px(px(rules::PAD_X))
             .py(px(rules::PAD_Y))
-            .child(div().w_full().line_height(px(rules::LINE_H)).line_clamp(rules::MAX_LINES).text_ellipsis().child(self.text.clone()))
+            .child(div().w_full().line_height(px(rules::LINE_H)).line_clamp(lines).text_ellipsis().child(self.text.clone()))
             .into_any_element()
     }
 }

@@ -12,7 +12,11 @@
 //! 3. Sound: a liquid slider for the master volume with a speaker at its left that mutes, the default output device's name under it,
 //!    and a chevron that lists the output devices. A click on one makes it Windows' default output
 //!    (`rf_win::sysstatus::audio::set_default_output`, which says how); the list ends with a link to Windows' sound settings. A
-//!    right click on the island's volume symbol opens the panel with this list open ([`ask_devices`]).
+//!    right click on the island's volume symbol opens the panel with this list open ([`ask_detail`]). Beside the chevron, the button
+//!    of the MIXER: EarTrumpet's flyout, which a user wanted here so that he could do without it. A section for every output device
+//!    in use (its name, its own slider), and under each the programs that play on that device, each its icon, its slider and its
+//!    level (`rf_win::appvolume::mixer`). With the setting "Ses simgesi uygulama seslerini açsın" a click on the island's volume
+//!    symbol opens the panel with the mixer open.
 //!
 //! AND, what the panel still lacked beside Windows' quick settings and macOS's Control Centre: a line at the top that says which programs are using
 //! the microphone or the camera now (`rf_win::sysstatus::inuse`; nothing while nobody is); a row of QUICK BUTTONS under the tiles
@@ -56,11 +60,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
+use rf_win::appvolume::{self, MixerApp, MixerDevice};
+use rf_win::dock::IconSource;
 use rf_win::dock::panel::{self as geo, CloseCause, PanelId};
 use rf_win::sysstatus::Subscription;
 use rf_win::sysstatus::audio;
@@ -82,9 +87,11 @@ enum Switch {
 use rf_win::sysstatus::toggles::{self, PowerMode};
 use rf_win::sysstatus::wifi::{self, Listing, WifiSnapshot};
 
-use super::backdrop::IslandGlass;
-use super::cc_model::{self, Area, Detail, Quick, QuickState, Section, Shown, Swap, Tile, Unfold, Words};
-use super::look::Palette;
+use super::cc_model::{self, Area, Detail, Part, Quick, QuickState, Section, Shown, Swap, Tile, Unfold, Words};
+use super::icons::{self, IconCache};
+use super::look::{Env, Palette};
+use super::list_turn::ListTurn;
+use super::row_glide::{RowGlide, row_height};
 use super::sysstate::{self, SysState};
 use crate::glass_watch::{self, PopupGlass};
 use crate::t;
@@ -95,17 +102,50 @@ const SL_VOLUME: usize = 0;
 const SL_MIC: usize = 2;
 /// The brightness sliders: this plus the display's place in the list (the primary one is 0).
 const SL_SCREEN: usize = 50;
-/// The mixer's sliders: this plus the program's place in the list.
+/// The mixer's sliders: this plus the slider's place in the detail (`cc_model::mixer_slot`).
 const SL_APP: usize = 100;
-/// A mixer row: the program's name, then its slider.
-const MIXER_NAME_W: f32 = 104.0;
-const MIXER_SLIDER_W: f32 = 184.0;
+/// A row of the mixer under a device's name, as in EarTrumpet's flyout: a picture (the program's icon, or the device's speaker),
+/// the slider, the level in per cent. The program's name is the picture's tooltip.
+const MIXER_ICON: f32 = 18.0;
+/// Cap on cached mixer app icons in the persistent Control Centre window so GPU sprite-atlas usage stays bounded.
+const MIXER_ICON_LIMIT: usize = 64;
+
+/// Resolves the icon source for a volume-mixer application row (`None` for the system sounds row or unknown apps).
+fn mixer_icon_source(app: &MixerApp) -> Option<IconSource> {
+    match (&app.package, &app.exe) {
+        _ if app.system => None,
+        (Some(id), _) => Some(IconSource::Packaged(id.clone())),
+        (None, Some(exe)) => Some(IconSource::File(exe.clone())),
+        (None, None) => None,
+    }
+}
+
+/// Cache key for a volume-mixer application icon at a given physical pixel size.
+fn mixer_icon_key(src: &IconSource, px_size: u32) -> String {
+    format!("{src:?}@{px_size}")
+}
+#[cfg(test)]
+const MIXER_SLIDER_W: f32 = cc_model::SLIDER_W;
+const MIXER_VALUE_W: f32 = 30.0;
+const MIXER_ROW_PAD: f32 = 8.0;
+const MIXER_ROW_GAP: f32 = 8.0;
+const MIXER_MIN_SLIDER_W: f32 = crate::liquid::SL_REST_W + 2.0 * crate::liquid::SL_BORDER;
 /// How often the line about the microphone and the camera is read again while the panel is open.
 const IN_USE_POLL: Duration = Duration::from_secs(3);
 /// The corner radius of a card, logical px (the window's own corners are the system's 8; a card sits 12 px inside them).
 const CARD_R: f32 = 12.0;
 /// How often the Wi-Fi bars are read again while the panel is open (Windows has no event for a signal that only changes).
 const WIFI_POLL: Duration = Duration::from_secs(5);
+
+fn mixer_slider_width(panel_width: f32) -> f32 {
+    let chrome_width = 2.0 * cc_model::PAD
+        + 2.0 * cc_model::DETAIL_PAD
+        + 2.0 * MIXER_ROW_PAD
+        + 2.0 * MIXER_ROW_GAP
+        + MIXER_ICON
+        + MIXER_VALUE_W;
+    (panel_width - chrome_width).max(MIXER_MIN_SLIDER_W)
+}
 
 /// A developer's switch, for a look at the panel of a machine that lacks something on a machine that has everything: the parts
 /// named in `RUSTYFILES_CC_WITHOUT` (a comma list of media, sound, brightness, wifi, bluetooth, network) are treated as not there.
@@ -139,8 +179,8 @@ type RowClick = Rc<dyn Fn(&mut CcView, &mut Window, &mut Context<CcView>)>;
 enum Ev {
     Media(MediaSnapshot),
     Mic(audio::AudioSnapshot),
-    /// The programs that play now, with their levels (read while the list of outputs is out).
-    Mixer(Vec<rf_win::appvolume::MixerApp>),
+    /// The output devices and the programs that play on them, with their levels (read while the mixer is out).
+    Mixer(Vec<MixerDevice>),
     /// What was read off the interface's thread: who uses the microphone and the camera, Windows' dark mode, the power mode.
     Seen(InUse, bool, Option<PowerMode>),
     Wifi(WifiSnapshot),
@@ -169,8 +209,23 @@ impl Render for Ghost {
     }
 }
 
+/// A row of the Wi-Fi list: a network, or the line that says they are being looked for.
+#[derive(Clone)]
+enum WifiRow {
+    Searching,
+    Network { ssid: String, icon: L, note: Option<&'static str>, mark: Option<L> },
+}
+
+impl WifiRow {
+    fn ssid(&self) -> Option<String> {
+        match self {
+            WifiRow::Searching => None,
+            WifiRow::Network { ssid, .. } => Some(ssid.clone()),
+        }
+    }
+}
+
 pub struct CcView {
-    island: Rc<RefCell<IslandGlass>>,
     hwnd: isize,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
@@ -178,6 +233,8 @@ pub struct CcView {
     shown: bool,
     /// A choice was made (a Windows page is opening) or the panel is easing out: a second click does nothing.
     closing: bool,
+    /// Explorer is the shell, so Windows' own quick settings can be opened (asked once per opening).
+    windows_shell: bool,
     /// Started at the open or the close; `true` is opening.
     anim: Option<(Instant, bool)>,
     focus: FocusHandle,
@@ -188,6 +245,10 @@ pub struct CcView {
 
     // what the live sources last said
     media: Option<MediaSnapshot>,
+    /// The media watcher has spoken since the panel opened (what `media` holds before that is from the last time it was open).
+    media_fresh: bool,
+    /// The media session is gone and its card waits for the next one (see `cc_model::waits_for_media`); ends by taking the card away.
+    media_gone: Option<Task<()>>,
     /// The default input device (the microphone), as the sound card's snapshot is the default output's.
     mic: Option<audio::AudioSnapshot>,
     in_use: InUse,
@@ -209,13 +270,15 @@ pub struct CcView {
     /// the tiles. How far it is out is `unfold`.
     detail: Option<Detail>,
     unfold: Unfold,
+    /// The sections that stood there when the panel was last at rest: what comes or goes since then moves with the glass.
+    rest: Vec<Section>,
     /// Which side of the sound card has the slider (0 the speaker, 1 the microphone), and which display of the brightness card
     /// (its place in `brightness`), with the motion while two change places.
     sound_swap: Swap,
     bright_swap: Swap,
     /// The clock the motions are asked with.
     born: Instant,
-    /// Draws the frames of a detail's motion (and moves the window where the panel grows with it).
+    /// Releases the space kept for a closing detail.
     _unfold: Option<Task<()>>,
     /// What the last press on a radio's button asked for, and when (`cc_model::shown_power`).
     wifi_ask: Option<(bool, Instant)>,
@@ -229,6 +292,12 @@ pub struct CcView {
     /// The network whose password is being asked for (a row with a field under its own), the field, and whether what was typed
     /// last cannot be a password (too short or too long).
     wifi_asking: Option<String>,
+    /// The tile's list that is out, and the one it has just taken the place of (the place itself stays).
+    list_shown: ListTurn<Detail>,
+    /// The rows of the Wi-Fi list, moving while networks come and go.
+    wifi_rows: RowGlide<WifiRow>,
+    /// How tall one of them is on this screen (`row_height`), for their places while they move.
+    wifi_row_h: f32,
     wifi_input: Option<Entity<InputState>>,
     wifi_bad: bool,
     /// The "Connect automatically" row under the field: ticked each time a password is asked for.
@@ -239,43 +308,50 @@ pub struct CcView {
     drag: Option<usize>,
     /// The volume the slider shows while the user drags it and until Windows has answered (the snapshot may lag a moment).
     vol_drag: Option<f32>,
+    /// When the volume preview chime last played, and a trailing chime waiting for cooldown to end after rapid wheel/key steps.
+    last_volume_chime: Option<Instant>,
+    _volume_chime: Option<Task<()>>,
     /// What a wheel turned over a slider left over that is less than a notch (a touchpad's small moves add up).
     wheel_rest: f32,
     /// The same two for the microphone: its level while dragged, and what the last click on it asked for.
     mic_drag: Option<f32>,
     mic_mute_ask: Option<(bool, Instant)>,
-    /// The mixer: the programs that play now, and the level a row shows while its slider is dragged (the list is read again only
-    /// every few seconds).
-    mixer: Vec<rf_win::appvolume::MixerApp>,
-    mixer_drag: Option<(String, f32)>,
+    /// The mixer: the output devices and the programs that play on them, and the level of each slider set since the list was last
+    /// read (it is read again only every few seconds): the device's id and the program's name (`None`: the device's own slider).
+    mixer: Vec<MixerDevice>,
+    mixer_drag: Vec<((String, Option<String>), f32)>,
+    /// The programs' icons in the mixer (the dock's own loading, `icons.rs`), kept while the panel lives.
+    icons: RefCell<IconCache>,
     /// The height last given to the window (logical px).
     reported: f32,
     _subs: Vec<Subscription2>,
 }
 
 /// GPUI's observer handle (named apart from `rf_win::sysstatus::Subscription`).
-type Subscription2 = gpui_kit::Subscription;
+type Subscription2 = gpui::Subscription;
 
-/// The wish for the list of output devices (a right click on the island's volume symbol), with when it was made: the control centre
-/// that opens next, or the one that is open, shows the list. A wish nobody took (the panel could not be opened) is forgotten after
-/// `DEVICES_ASK_LIFE`, so that an ordinary opening later does not come with the list.
+/// The wish for a detail from outside the panel, with when it was made: the list of output devices (a right click on the island's
+/// volume symbol), or the mixer (a click on it, with the setting "Ses simgesi uygulama seslerini açsın" on). The control centre that
+/// opens next, or the one that is open, shows it. A wish nobody took (the panel could not be opened) is forgotten after
+/// `DETAIL_ASK_LIFE`, so that an ordinary opening later does not come with the detail.
 #[derive(Default)]
-struct DevicesAsk(Option<Instant>);
+struct DetailAsk(Option<(Detail, Instant)>);
 
-impl gpui::Global for DevicesAsk {}
+impl gpui::Global for DetailAsk {}
 
-const DEVICES_ASK_LIFE: std::time::Duration = std::time::Duration::from_secs(2);
+const DETAIL_ASK_LIFE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Asks for the list of output devices: see [`DevicesAsk`]. The caller opens the control centre when it is not open.
-pub fn ask_devices(cx: &mut App) {
-    cx.set_global(DevicesAsk(Some(Instant::now())));
+/// Asks for a detail (the list of output devices, or the mixer): see [`DetailAsk`]. The caller opens the control centre when it is
+/// not open.
+pub fn ask_detail(detail: Detail, cx: &mut App) {
+    cx.set_global(DetailAsk(Some((detail, Instant::now()))));
 }
 
 impl CcView {
-    pub fn new(island: Rc<RefCell<IslandGlass>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // the sound and the network change under the open panel (the keyboard's volume keys, a cable pulled): redraw
         let mut subs = vec![cx.observe_global::<SysState>(|this, cx| {
-            if this.drag != Some(SL_VOLUME) {
+            if !this.dragging_speaker(cx) {
                 this.vol_drag = None;
             }
             if this.shown {
@@ -284,25 +360,27 @@ impl CcView {
                 cx.notify();
             }
         })];
-        // the list of output devices asked for while the panel is open (a right click on the volume symbol): it opens where it is
-        subs.push(cx.observe_global::<DevicesAsk>(|this, cx| {
-            if this.shown && !this.closing && this.take_devices_ask(cx) {
+        // a detail asked for while the panel is open (a right click on the volume symbol): it opens where it is
+        subs.push(cx.observe_global::<DetailAsk>(|this, cx| {
+            if this.shown && !this.closing && this.take_detail_ask(cx) {
                 this.refit(cx);
                 cx.notify();
             }
         }));
         CcView {
-            island,
             hwnd: crate::look::window::hwnd_of(window),
             popup: None,
             _watch: None,
             shown: false,
             closing: false,
+            windows_shell: false,
             anim: None,
             focus: cx.focus_handle(),
             stops: RefCell::new(HashMap::new()),
             mute_ask: None,
             media: None,
+            media_fresh: false,
+            media_gone: None,
             mic: None,
             in_use: InUse::default(),
             dark: false,
@@ -316,6 +394,7 @@ impl CcView {
             _tasks: Vec::new(),
             detail: None,
             unfold: Unfold::folded(),
+            rest: Vec::new(),
             sound_swap: Swap::at(0),
             bright_swap: Swap::at(0),
             born: Instant::now(),
@@ -326,31 +405,39 @@ impl CcView {
             wired_ask: None,
             joining: None,
             wifi_asking: None,
+            list_shown: ListTurn::new(),
+            wifi_rows: RowGlide::new(),
+            wifi_row_h: cc_model::DETAIL_ROW_H,
             wifi_input: None,
             wifi_bad: false,
             wifi_auto: true,
             bt_busy: None,
             drag: None,
             vol_drag: None,
+            last_volume_chime: None,
+            _volume_chime: None,
             wheel_rest: 0.0,
             mic_drag: None,
             mic_mute_ask: None,
             mixer: Vec::new(),
-            mixer_drag: None,
+            mixer_drag: Vec::new(),
+            icons: RefCell::new(IconCache::default()),
             reported: 0.0,
             _subs: subs,
         }
     }
 
-    /// Takes the wish for the list of output devices, when there is a fresh one: the list is open. True when it was taken.
-    fn take_devices_ask(&mut self, cx: &mut Context<Self>) -> bool {
-        if !cx.try_global::<DevicesAsk>().is_some_and(|a| a.0.is_some_and(|at| at.elapsed() < DEVICES_ASK_LIFE)) {
-            return false;
-        }
-        cx.set_global(DevicesAsk(None));
-        // (asked for from outside: it is there, it does not open out)
-        self.detail = Some(Detail::Outputs);
+    /// Takes the wish for a detail, when there is a fresh one: the detail is open. True when it was taken.
+    fn take_detail_ask(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(detail) = cx.try_global::<DetailAsk>().and_then(|a| a.0).filter(|(_, at)| at.elapsed() < DETAIL_ASK_LIFE).map(|(d, _)| d) else { return false };
+        cx.set_global(DetailAsk(None));
+        // (asked for from outside: it is there, it does not open out; cancel any pending fold-away timer)
+        self.detail = Some(detail);
         self.unfold = Unfold::open();
+        self._unfold = None;
+        if detail == Detail::Mixer {
+            self.read_mixer(cx);
+        }
         true
     }
 
@@ -438,7 +525,7 @@ impl CcView {
     }
 
     fn quick_state(&self) -> QuickState {
-        QuickState { dark: self.dark, awake: toggles::is_awake(), power: self.power }
+        QuickState { dark: self.dark, awake: toggles::is_awake(), power: self.power, saver: self.battery.is_some_and(|b| b.saver) }
     }
 
     /// The quick buttons the row shows now (`cc_model::quick_buttons`).
@@ -457,10 +544,10 @@ impl CcView {
             media: self.media.as_ref().is_some_and(|m| m.session.is_some()) && !hidden("media", cx),
             sound: !self.sound_sides(cx).is_empty(),
             brightness: if hidden("brightness", cx) { 0 } else { self.brightness.iter().filter(|b| b.available).count() },
-            // (the mixer's rows are the programs that play now)
+            // (the mixer's rows are the devices' sections, heads included)
             // (and the password's two rows in Wi-Fi's, while one is asked for)
             detail: self.detail_now().map(|d| {
-                let mixer = if d == Detail::Mixer { cc_model::mixer_rows(self.mixer.len()) } else { 0 };
+                let mixer = if d == Detail::Mixer { cc_model::mixer_rows(&self.mixer_apps()) } else { 0 };
                 // (two: the field, and "Connect automatically" under it)
                 let asking = 2 * usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
                 (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking)
@@ -512,9 +599,9 @@ impl CcView {
         Some(b)
     }
 
-    /// The window's height now, logical px (it follows a detail that has to make the panel taller while it opens out).
+    /// Give the host one destination, even when a snapshot arrives halfway through the motion.
     pub fn height(&self, cx: &App) -> f32 {
-        cc_model::height_at(&self.shown_now(cx), self.unfold.value(self.now_ms()))
+        self.unfold.host_height(&self.shown_now(cx), super::grow_host::active_for(PanelId::CONTROL_CENTRE, cx), self.now_ms())
     }
 
     /// Tells the panel when what is shown wants another height.
@@ -535,7 +622,9 @@ impl CcView {
     pub fn on_open(&mut self, _dark: bool, _window: &mut Window, cx: &mut Context<Self>) {
         self.shown = true;
         self.closing = false;
+        self.windows_shell = rf_win::shell_switch::explorer_is_shell();
         self.anim = Some((Instant::now(), true));
+        self.rest.clear();
         self.detail = None;
         self.unfold = Unfold::folded();
         self._unfold = None;
@@ -546,9 +635,10 @@ impl CcView {
         self.wifi_asking = None;
         self.wifi_bad = false;
         self.bt_busy = None;
-        self.take_devices_ask(cx);
+        self.take_detail_ask(cx);
         self.drag = None;
         self.vol_drag = None;
+        self._volume_chime = None;
         self.mute_ask = None;
         self.mic_drag = None;
         self.mic_mute_ask = None;
@@ -563,7 +653,7 @@ impl CcView {
         self.shown = true;
         self.closing = false;
         self.anim = None;
-        if self.take_devices_ask(cx) {
+        if self.take_detail_ask(cx) {
             self.refit(cx);
         }
         window.focus(&self.focus, cx);
@@ -584,11 +674,11 @@ impl CcView {
 
     /// The window is on the screen: the glass goes on, the keyboard goes to the panel.
     pub fn on_shown(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.popup.is_none() && self.shown {
+        if self.shown && self.popup.as_ref().is_none_or(|g| g.done()) {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(PanelId::CONTROL_CENTRE, cx) {
                 Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
-                None => PopupGlass::start_dock_panel(self.hwnd, dark),
+                None => PopupGlass::start_island_panel(self.hwnd, dark),
             });
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
@@ -604,6 +694,7 @@ impl CcView {
         self.unfold = Unfold::folded();
         self._unfold = None;
         self.drag = None;
+        self._volume_chime = None;
         cx.notify();
     }
 
@@ -614,8 +705,26 @@ impl CcView {
         self.popup = None;
         self._watch = None;
         self.live = None;
+        self.media_gone = None;
+        self._volume_chime = None;
         self._tasks.clear();
+        self.prune_mixer_icons(cx);
         cx.notify();
+    }
+
+    /// Evicts stale-scale and inactive mixer icons above the cache cap and retires them from GPUI's sprite atlas.
+    fn prune_mixer_icons(&self, cx: &mut Context<Self>) {
+        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let px_size = (MIXER_ICON * scale.max(1.0)).ceil() as u32;
+        let keep: std::collections::HashSet<String> = self
+            .mixer
+            .iter()
+            .flat_map(|dev| &dev.apps)
+            .filter_map(mixer_icon_source)
+            .map(|src| mixer_icon_key(&src, px_size))
+            .collect();
+        let evicted = self.icons.borrow_mut().prune_returning(MIXER_ICON_LIMIT, |k| keep.contains(k));
+        super::tray_strip::retire(evicted, cx);
     }
 
     /// Opens a detail out, or folds it back when it is the open one. (A detail takes the place of other cards and grows out of the
@@ -658,35 +767,63 @@ impl CcView {
     /// Reads the mixer off this thread (the audio service is asked across processes) and takes it when it has come.
     fn read_mixer(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let mixer = cx.background_executor().spawn(async { rf_win::appvolume::mixer() }).await;
+            let mixer = cx.background_executor().spawn(async { appvolume::mixer() }).await;
             let _ = this.update(cx, |me, cx| me.apply(Ev::Mixer(mixer), cx));
         })
         .detach();
     }
 
-    /// Draws the frames of the detail's motion until it has come to rest (about 7 ms apart: every frame of a fast display), and
-    /// lets the window follow where the panel grows with the card.
+    /// How many programs play on each device of the mixer, in its order.
+    fn mixer_apps(&self) -> Vec<usize> {
+        self.mixer.iter().map(|d| d.apps.len()).collect()
+    }
+
+    /// What the mixer's slider `slot` is: a device's own (no program), or a program's on it (`cc_model::mixer_slot`).
+    fn mixer_slider(&self, slot: usize) -> Option<(&MixerDevice, Option<&MixerApp>)> {
+        let (d, app) = cc_model::mixer_slot(&self.mixer_apps(), slot)?;
+        let dev = self.mixer.get(d)?;
+        Some((dev, app.and_then(|a| dev.apps.get(a))))
+    }
+
+    /// Whether that device is the one the sound card's slider is for (the default output, as the sound thread knows it now: the
+    /// mixer's own reading may be a few seconds old). Its slider in the mixer IS the sound card's: the same write, the same value.
+    fn is_speaker(&self, dev: &MixerDevice, cx: &App) -> bool {
+        sysstate::audio(cx).is_some_and(|a| a.available && a.devices.iter().any(|d| d.default && d.id == dev.id))
+    }
+
+    /// The slider being dragged is the default output's: the sound card's, or the default device's in the mixer.
+    fn dragging_speaker(&self, cx: &App) -> bool {
+        match self.drag {
+            Some(SL_VOLUME) => true,
+            Some(which) if which >= SL_APP => self.mixer_slider(which - SL_APP).is_some_and(|(d, app)| app.is_none() && self.is_speaker(d, cx)),
+            _ => false,
+        }
+    }
+
+    /// Frames come from the window. Only a closing detail needs a deadline, cancelled if it reopens.
     fn run_unfold(&mut self, cx: &mut Context<Self>) {
+        self._unfold = None;
+        if self.unfold.opening() {
+            return;
+        }
+        let delay = self.unfold.remaining_ms(self.now_ms());
+        if delay == 0 {
+            self.detail = None;
+            return;
+        }
         self._unfold = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(7)).await;
-                let Ok(done) = this.update(cx, |me, cx| {
-                    let now = me.now_ms();
-                    if me.unfold.settled(now) && !me.unfold.opening() {
+            cx.background_executor().timer(Duration::from_millis(delay + 1)).await;
+            let _ = this.update(cx, |me, cx| {
+                if !me.unfold.opening() {
+                    if me.unfold.settled(me.now_ms()) {
                         me.detail = None;
+                        me.refit(cx);
+                        cx.notify();
+                    } else {
+                        me.run_unfold(cx);
                     }
-                    // (the same frames draw the rows whose items are changing places)
-                    let done = me.unfold.settled(now) && me.sound_swap.settled(now) && me.bright_swap.settled(now);
-                    me.refit(cx);
-                    cx.notify();
-                    done
-                }) else {
-                    break;
-                };
-                if done {
-                    break;
                 }
-            }
+            });
         }));
     }
 
@@ -732,7 +869,11 @@ impl CcView {
             return;
         }
         let Some(n) = self.wifi.as_ref().and_then(|w| w.networks.iter().find(|n| n.ssid == ssid)).cloned() else { return };
-        if n.connected {
+        if n.connected && wants_sign_in(cx) {
+            // a train's or a hotel's network before its sign-in: the press is for its sign-in page, as in Windows' own list (it
+            // disconnected, and the row then said only "Saved")
+            self.open_link(network::SIGN_IN_PAGE.to_string(), cx);
+        } else if n.connected {
             self.joining = None;
             self.wifi_asking = None;
             wifi::disconnect();
@@ -821,6 +962,8 @@ impl CcView {
     /// Starts what runs while the panel is open: the media session, Wi-Fi, Bluetooth, the battery (if there is one), the brightness,
     /// and the 5 s look at the Wi-Fi bars.
     fn start_live(&mut self, cx: &mut Context<Self>) {
+        self.media_fresh = false;
+        self.media_gone = None;
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Ev>();
         let t_mic = tx.clone();
         let mic = audio::subscribe_input(move |s| {
@@ -844,7 +987,8 @@ impl CcView {
                 let _ = t_bat.unbounded_send(Ev::Battery(b));
             })
         });
-        let brightness = brightness::open_all(move |list| {
+        let external = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_monitor_brightness);
+        let brightness = brightness::open_all(external, move |list| {
             let _ = t_br.unbounded_send(Ev::Brightness(list.to_vec()));
         });
         self.live = Some(Live { media, _mic: mic, wifi, _bluetooth: bluetooth, _battery: battery, brightness });
@@ -908,19 +1052,39 @@ impl CcView {
         self._tasks = vec![events, poll, seen, tick];
     }
 
+    fn set_media(&mut self, m: MediaSnapshot, cx: &mut Context<Self>) {
+        // the picture GPUI draws is made once per artwork, here (the pixels were decoded and cut down on the media thread)
+        let id = m.session.as_ref().and_then(|s| s.artwork.as_ref()).map(|a| a.id);
+        if id != self.art.as_ref().map(|a| a.0) {
+            let new = id.and_then(|id| m.session.as_ref().and_then(|s| s.artwork.as_deref()).and_then(art_image).map(|i| (id, i)));
+            // (this window is hidden and used again, never closed: every track's artwork stayed in its sprite atlas)
+            let old = std::mem::replace(&mut self.art, new);
+            super::tray_strip::retire(old.map(|(_, i)| i).into_iter().collect(), cx);
+        }
+        self.media = Some(m);
+    }
+
     fn apply(&mut self, ev: Ev, cx: &mut Context<Self>) {
         match ev {
             Ev::Media(m) => {
-                // the picture GPUI draws is made once per artwork, here (the pixels were decoded and cut down on the media thread)
-                let id = m.session.as_ref().and_then(|s| s.artwork.as_ref()).map(|a| a.id);
-                match (id, self.art.as_ref().map(|a| a.0)) {
-                    (None, _) => self.art = None,
-                    (Some(id), cur) if cur != Some(id) => {
-                        self.art = m.session.as_ref().and_then(|s| s.artwork.as_deref()).and_then(art_image).map(|i| (id, i));
+                let had = self.media_fresh && self.media.as_ref().is_some_and(|m| m.session.is_some());
+                self.media_fresh = true;
+                if cc_model::waits_for_media(had, &m) {
+                    if self.media_gone.is_none() {
+                        self.media_gone = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(cc_model::MEDIA_WAIT).await;
+                            let _ = this.update(cx, |me, cx| {
+                                me.set_media(m, cx);
+                                me.drop_orphan_detail(cx);
+                                me.refit(cx);
+                                cx.notify();
+                            });
+                        }));
                     }
-                    _ => {}
+                    return;
                 }
-                self.media = Some(m);
+                self.media_gone = None;
+                self.set_media(m, cx);
             }
             Ev::Mic(m) => {
                 if self.drag != Some(SL_MIC) {
@@ -931,8 +1095,12 @@ impl CcView {
             Ev::Mixer(mixer) => {
                 // (a level being dragged is not taken back by an older reading)
                 if !self.drag.is_some_and(|d| d >= SL_APP) {
-                    self.mixer_drag = None;
+                    self.mixer_drag.clear();
                     self.mixer = mixer;
+                    let over = self.icons.borrow().len() > MIXER_ICON_LIMIT;
+                    if over {
+                        self.prune_mixer_icons(cx);
+                    }
                 }
             }
             Ev::Seen(using, dark, power) => {
@@ -961,6 +1129,8 @@ impl CcView {
             // (DDC/CI misses a transfer now and then even after the retries: a monitor that answered before and does not now keeps its
             // row rather than losing it for one opening)
             Ev::Brightness(list) => {
+                // (fewer displays than last time: a monitor unplugged, or external ones switched off in Settings)
+                self.brightness.truncate(list.len());
                 for (i, b) in list.into_iter().enumerate() {
                     let old = self.brightness.get(i).copied();
                     if self.drag != Some(SL_SCREEN + i) && (b.available || !old.is_some_and(|o| o.available)) {
@@ -1003,6 +1173,11 @@ impl CcView {
             }
             Quick::Awake => toggles::set_awake(!toggles::is_awake()),
             Quick::Power => {
+                // (energy saver holds the mode: its page, where it is turned off, instead of a mode Windows would put back at once)
+                if let Some(page) = q.page_at(&self.quick_state()) {
+                    self.open_settings(page, cx);
+                    return;
+                }
                 if let Some(next) = self.power.map(toggles::next_mode)
                     && toggles::set_power_mode(next)
                 {
@@ -1036,7 +1211,8 @@ impl CcView {
             return;
         }
         self.closing = true;
-        super::actions::run_rustyfiles(vec!["--settings=dock".to_string()]);
+        // The card that chooses what this panel shows stands on the right island page (issue 3067). The general Dock page does not hold it.
+        super::actions::run_rustyfiles(vec!["--settings=dock/tray".to_string()]);
         cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
     }
 
@@ -1052,7 +1228,6 @@ impl CcView {
             if self.detail.is_some_and(|d| d.upwards() && d != Detail::Mixer) && self.unfold.opening() {
                 self.detail = Some(if side == 0 { Detail::Outputs } else { Detail::Inputs });
             }
-            self.run_unfold(cx);
             self.refit(cx);
             return cx.notify();
         }
@@ -1076,7 +1251,6 @@ impl CcView {
             return;
         }
         self.bright_swap.go(index, self.now_ms(), crate::settings::animations());
-        self.run_unfold(cx);
         cx.notify();
     }
 
@@ -1097,11 +1271,7 @@ impl CcView {
         }
         self.closing = true;
         std::thread::spawn(move || {
-            let shown = url.clone();
-            let ok = rf_win::sta::call(Duration::from_secs(15), move || rf_win::shell::open(Path::new(&url))).and_then(Result::ok);
-            if ok.is_none() {
-                log::warn!("control centre: cannot open {shown}");
-            }
+            super::panel_parts::open_now(&format!("control centre: cannot open {url}"), move || rf_win::shell::open(Path::new(&url)));
         });
         cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
     }
@@ -1118,27 +1288,89 @@ impl CcView {
         });
     }
 
-    fn drag_to(&mut self, which: usize, fraction: f32, cx: &mut Context<Self>) {
+    /// Puts the panel away and opens Windows' own quick settings (issue 4874). Its keys are sent once our window has gone: the flyout
+    /// closes when another window takes the focus, which a panel that goes gives back to the window before it. They are our own
+    /// injected Win+A, so the key layer leaves them to Windows (`winkey::layer`).
+    fn open_windows_panel(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || self.closing {
+            return;
+        }
+        self.closing = true;
+        cx.defer(|cx| {
+            super::panel::close(CloseCause::Chosen, cx);
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_millis(350)).await;
+                if !rf_win::dock::triggers::quick_settings() {
+                    log::warn!("control centre: the keys that open Windows' quick settings were not accepted");
+                }
+            })
+            .detach();
+        });
+    }
+
+    /// Plays Windows' Default Beep at the current output volume right away (when a pointer click or drag on the volume slider ends).
+    fn play_volume_chime(&mut self) {
+        self._volume_chime = None;
+        self.last_volume_chime = Some(Instant::now());
+        audio::play_volume_feedback();
+    }
+
+    /// Plays the volume preview for a wheel notch or key step: immediately past the cooldown, else schedules one trailing chime when
+    /// the cooldown ends so rapid scrolling or a held arrow key does not stutter and the final level is still heard.
+    fn play_volume_chime_step(&mut self, cx: &mut Context<Self>) {
+        if !volume_preview_wanted(cx) {
+            return;
+        }
+        let since = self.last_volume_chime.map(|at| at.elapsed().as_millis() as u64);
+        match cc_model::volume_chime_delay(since) {
+            None => self.play_volume_chime(),
+            Some(wait_ms) => {
+                self._volume_chime = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(wait_ms)).await;
+                    let _ = this.update(cx, |me, _| {
+                        if me.shown && !me.closing {
+                            me.play_volume_chime();
+                        }
+                    });
+                }));
+            }
+        }
+    }
+
+    fn drag_to(&mut self, which: usize, fraction: f32, cx: &mut Context<Self>) -> bool {
+        let mut volume_changed = false;
         match which {
             SL_VOLUME => {
                 let a = sysstate::audio(cx);
                 let steps = a.as_ref().map_or(0, |a| a.steps);
                 let v = audio::slider_to_volume(fraction, steps);
+                let prev = self.vol_drag.or_else(|| a.as_ref().map(|a| audio::slider_to_volume(a.volume, steps)));
+                let unmute = a.is_some_and(|a| a.muted) && v > 0.0;
                 if self.vol_drag != Some(v) {
                     self.vol_drag = Some(v);
                     audio::set_volume(fraction);
                     // like Windows' own slider: raising the volume of a muted speaker unmutes it
-                    if a.is_some_and(|a| a.muted) && v > 0.0 {
+                    if unmute {
                         audio::set_muted(false);
                     }
+                    volume_changed = prev != Some(v) || unmute;
                 }
             }
             app if app >= SL_APP => {
-                if let Some(name) = self.mixer.get(app - SL_APP).map(|a| a.name.clone()) {
-                    let level = fraction.clamp(0.0, 1.0);
-                    rf_win::appvolume::set_mixer_level(&name, level);
-                    self.mixer_drag = Some((name, level));
+                let Some((device, name, speaker)) = self.mixer_slider(app - SL_APP).map(|(d, a)| (d.id.clone(), a.map(|a| a.name.clone()), a.is_none() && self.is_speaker(d, cx))) else {
+                    cx.notify();
+                    return false;
+                };
+                // (the default output's own slider is the sound card's: its rounding, its unmuting, and its echo kept off)
+                if speaker {
+                    return self.drag_to(SL_VOLUME, fraction, cx);
                 }
+                let level = fraction.clamp(0.0, 1.0);
+                match &name {
+                    Some(n) => appvolume::set_mixer_level(&device, n, level),
+                    None => appvolume::set_device_level(&device, level),
+                }
+                cc_model::mixer_set(&mut self.mixer_drag, (device, name), level);
             }
             SL_MIC => {
                 let steps = self.mic.as_ref().map_or(0, |a| a.steps);
@@ -1161,6 +1393,7 @@ impl CcView {
             _ => {}
         }
         cx.notify();
+        volume_changed
     }
 
     /// The wheel turned over a slider: one part of it per notch, up raises (issue 216), as the arrow keys do.
@@ -1168,6 +1401,7 @@ impl CcView {
         let lines = match ev.delta {
             ScrollDelta::Lines(p) => if p.y != 0.0 { p.y } else { p.x },
             ScrollDelta::Pixels(p) => f32::from(p.y) / 16.0,
+            // (a wheel set to one screen at a time: a page is one notch)
         };
         let notches = rf_win::appvolume::take_notches(&mut self.wheel_rest, rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()));
         cx.stop_propagation();
@@ -1179,7 +1413,9 @@ impl CcView {
         for _ in 0..notches.unsigned_abs() {
             frac = cc_model::slider_key(frac, key, false, parts).unwrap_or(frac);
         }
-        self.drag_to(which, frac, cx);
+        if self.drag_to(which, frac, cx) && which == SL_VOLUME {
+            self.play_volume_chime_step(cx);
+        }
     }
 
     /// A slider's share now and how many parts it has, for the keyboard.
@@ -1190,7 +1426,13 @@ impl CcView {
                 Some((audio::volume_to_slider(self.vol_drag.unwrap_or(a.volume)), cc_model::slider_parts(a.steps)))
             }
             SL_MIC => self.mic.as_ref().map(|a| (audio::volume_to_slider(self.mic_drag.unwrap_or(a.volume)), cc_model::slider_parts(a.steps))),
-            app if app >= SL_APP => self.mixer.get(app - SL_APP).map(|a| (self.mixer_level(a), 20)),
+            app if app >= SL_APP => {
+                let (d, a) = self.mixer_slider(app - SL_APP)?;
+                if a.is_none() && self.is_speaker(d, cx) {
+                    return self.slider_state(SL_VOLUME, cx);
+                }
+                Some((self.mixer_level(d, a, cx), 20))
+            }
             screen if (SL_SCREEN..SL_APP).contains(&screen) => self.brightness.get(screen - SL_SCREEN).filter(|b| b.available).map(|b| (b.fraction(), 20)),
             _ => None,
         }
@@ -1229,7 +1471,7 @@ impl CcView {
             .border_color(transparent_black())
             .cursor_pointer()
             .when_some(focus, |d, f| d.track_focus(f).focus_visible(move |s| s.border_color(ring)))
-            .when_some(tip, |d, tip| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx)))
+            .when_some(tip, |d, tip| d.tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx)))
             .when(lit, |d| d.bg(look.accent))
             .when(!lit, |d| d.bg(look.pal.field_fill().hsla()).hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
             .child(Icon::new(icon).size(px(size * 0.45)).text_color(glyph))
@@ -1302,7 +1544,7 @@ impl CcView {
                     .child(div().truncate().text_xs().text_color(secondary).child(text.subtitle)),
             )
             // (a tile that opens out says so, and which way it is now)
-            .when(matches!(act, TileAct::Detail(_)), |d| d.child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(px(14.)).flex_shrink_0().text_color(secondary)))
+            .when(matches!(act, TileAct::Detail(_)), |d| d.child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(icon::SM).text_color(secondary)))
             .on_click(cx.listener(move |this, _, _, cx| match act {
                 TileAct::Detail(d) => this.toggle_detail(d, cx),
                 TileAct::Page(uri) => this.open_settings(uri, cx),
@@ -1319,7 +1561,7 @@ impl CcView {
             items.push(match t {
                 Tile::Wifi => {
                     let w = self.wifi_now().unwrap_or_default();
-                    self.tile("cc-wifi", cc_model::wifi_icon(&w), cc_model::wifi_text(&w, net.as_ref(), words), cc_model::wifi_tag(&w), look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
+                    self.tile("cc-wifi", cc_model::wifi_icon(&w, net.as_ref()), cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
                 }
                 Tile::Network => match self.wired_card() {
                     // a wired card: the Ethernet tile, whose button turns it on and off
@@ -1335,7 +1577,7 @@ impl CcView {
                 },
                 Tile::Bluetooth => {
                     let b = self.bt_now().unwrap_or_default();
-                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), cc_model::bluetooth_text(&b, words), cc_model::bluetooth_tag(&b), look, act, Some(Switch::Radio(RadioKind::Bluetooth)), cx)
+                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), cc_model::bluetooth_text(&b, words), None, look, act, Some(Switch::Radio(RadioKind::Bluetooth)), cx)
                 }
                 Tile::Battery => {
                     let b = self.battery.unwrap_or_default();
@@ -1369,7 +1611,7 @@ impl CcView {
                 .border_color(transparent_black())
                 .focus_visible(move |s| s.border_color(ring))
                 .hover(move |s| s.text_color(hover))
-                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Sonraki kaynak")).build(w, cx))
+                .tooltip(|_, cx| rf_ui::tooltip::label(t!("Sonraki kaynak"), cx))
                 .on_click(cx.listener(|this, _, _, _| this.next_source()))
         });
         let time = media.timeline.map(|t| cc_model::media_time(&t, s.playing, now));
@@ -1386,7 +1628,7 @@ impl CcView {
                 .child(div().h_full().w(relative(t.fraction_at(now, s.playing).clamp(0.0, 1.0))).rounded_full().bg(fill))
         });
         let art = match &self.art {
-            Some((_, img)) => gpui_kit::img(img.clone()).size(px(56.)).rounded(px(10.)).into_any_element(),
+            Some((_, img)) => gpui::img(img.clone()).size(px(56.)).rounded(px(10.)).into_any_element(),
             None => div()
                 .size(px(56.))
                 .rounded(px(10.))
@@ -1412,9 +1654,9 @@ impl CcView {
                 .border_2()
                 .border_color(transparent_black())
                 // (a button that cannot be pressed is not a keyboard stop either)
-                .when(on, |d| d.track_focus(&focus).focus_visible(move |s| s.border_color(ring)).tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx)))
+                .when(on, |d| d.track_focus(&focus).focus_visible(move |s| s.border_color(ring)).tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx)))
                 .when(on, |d| d.cursor_pointer().hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
-                .child(Icon::new(icon).size(px(16.)).text_color(c))
+                .child(Icon::new(icon).size(icon::MD).text_color(c))
                 .when(on, |d| d.on_click(cx.listener(move |this, _, _, _| this.transport(t))))
         };
         Some(
@@ -1455,13 +1697,31 @@ impl CcView {
     }
 
 
-    /// The level a mixer row shows: the one being dragged to, else the program's own.
-    fn mixer_level(&self, app: &rf_win::appvolume::MixerApp) -> f32 {
-        self.mixer_drag.as_ref().filter(|(name, _)| *name == app.name).map_or(app.level.volume, |(_, v)| *v)
+    /// The level a slider of the mixer shows: the default output's own is the sound card's; another is the one being dragged to,
+    /// else what was read.
+    fn mixer_level(&self, dev: &MixerDevice, app: Option<&MixerApp>, cx: &App) -> f32 {
+        if app.is_none() && self.is_speaker(dev, cx) {
+            return self.slider_state(SL_VOLUME, cx).map_or(dev.level.volume, |(f, _)| f);
+        }
+        let key = (dev.id.as_str(), app.map(|a| a.name.as_str()));
+        let read = app.map_or(dev.level.volume, |a| a.level.volume);
+        self.mixer_drag.iter().find(|((d, n), _)| (d.as_str(), n.as_deref()) == key).map_or(read, |(_, v)| *v)
+    }
+
+    /// Whether a slider of the mixer is muted (its symbol says so): the default output's as the sound card knows it.
+    fn mixer_muted(&self, dev: &MixerDevice, app: Option<&MixerApp>, cx: &App) -> bool {
+        if app.is_none() && self.is_speaker(dev, cx) {
+            return sysstate::audio(cx).is_some_and(|a| a.muted);
+        }
+        // (a level above nothing that was just dragged to took the mute off: `appvolume::set_mixer_level`)
+        let key = (dev.id.as_str(), app.map(|a| a.name.as_str()));
+        let raised = self.mixer_drag.iter().any(|((d, n), v)| (d.as_str(), n.as_deref()) == key && *v > 0.0);
+        !raised && app.map_or(dev.level.muted, |a| a.level.muted)
     }
 
     /// A slider `width` wide (the cards' are `SLIDER_W`; a mixer row's is narrower).
     fn slider_of(&self, which: usize, frac: f32, width: f32, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let width = width.max(crate::liquid::SL_REST_W + 2.0 * crate::liquid::SL_BORDER);
         let group: SharedString = format!("cc-slider-{which}").into();
         let dragging = self.drag == Some(which);
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
@@ -1488,19 +1748,21 @@ impl CcView {
             .tooltip({
                 // (read as it is drawn: it follows the wheel and a drag while it is up)
                 let me = cx.entity().downgrade();
-                move |w, cx| {
+                move |_, cx| {
                     let me = me.clone();
-                    gpui_kit::component::tooltip::Tooltip::element(move |_, cx| {
+                    let mut level = None;
+                    rf_ui::tooltip::live(move |cx| {
                         let now = me.upgrade().and_then(|e| e.read(cx).slider_state(which, cx)).map_or(frac, |(f, _)| f);
-                        format!("{} %", (now * 100.0).round() as i32)
-                    })
-                    .build(w, cx)
+                        slider_label(now, &mut level)
+                    }, cx)
                 }
             })
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                 let Some((frac, parts)) = this.slider_state(which, cx) else { return };
                 if let Some(f) = cc_model::slider_key(frac, ev.keystroke.key.as_str(), ev.keystroke.modifiers.shift, parts) {
-                    this.drag_to(which, f, cx);
+                    if this.drag_to(which, f, cx) && which == SL_VOLUME {
+                        this.play_volume_chime_step(cx);
+                    }
                     cx.stop_propagation();
                 }
             }))
@@ -1534,12 +1796,21 @@ impl CcView {
     }
 
     fn drag_ended(&mut self, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() {
+        if let Some(which) = self.drag.take() {
+            if which == SL_VOLUME && volume_preview_wanted(cx) {
+                self.play_volume_chime();
+            }
             cx.notify();
         }
     }
 
-    fn render_sound(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_sound(
+        &self,
+        panel_width: f32,
+        look: &Look,
+        words: Words,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let sides = self.sound_sides(cx);
         let open = self.sound_open(cx)?;
         let now = self.now_ms();
@@ -1551,8 +1822,9 @@ impl CcView {
         // (the row ends with the chevron of the devices, and before it the mixer's button where there is a speaker)
         let has_mixer = sides.contains(&0);
         let ends = if has_mixer { 2.0 } else { 1.0 } * (cc_model::HEAD + cc_model::ROW_GAP);
-        let open_w = cc_model::open_width(sides.len(), cc_model::CARD_INNER - ends);
-        let slider_w = cc_model::open_slider(open_w);
+        let inner_width = cc_model::card_inner_width(panel_width);
+        let open_w = cc_model::open_width(sides.len(), inner_width - ends);
+        let slider_w = cc_model::open_slider(open_w, inner_width);
         let moving = self.sound_swap.open() == open;
         let mut row = h_flex().h(px(cc_model::HEAD)).gap(px(cc_model::ROW_GAP)).items_center();
         for side in sides.iter().copied() {
@@ -1616,7 +1888,7 @@ impl CcView {
             .items_center()
             .text_xs()
             .text_color(look.pal.text_secondary().hsla())
-            .child(Icon::new(icon).size(px(12.)).flex_shrink_0().text_color(look.accent))
+            .child(Icon::new(icon).size(icon::XS).text_color(look.accent))
             .child(div().truncate().child(cc_model::in_use_text(&self.in_use, words)))
             .into_any_element()
     }
@@ -1634,8 +1906,23 @@ impl CcView {
         (self.detail_head(t!("Giriş aygıtları").to_string(), None, look, cx), rows)
     }
 
+    /// How much of a detail's name and of its switch is seen while one tile's list takes the place of another's: a switch that both
+    /// have, in the same position, stands still.
+    fn head_seen(&self) -> (f32, f32) {
+        let now = self.now_ms();
+        let Some((_, seen)) = self.list_shown.seen(now) else { return (1.0, 1.0) };
+        let power = |d| match d {
+            Detail::Wifi => self.wifi_now().map(|w| w.power),
+            Detail::Bluetooth => self.bt_now().map(|b| b.power),
+            _ => None,
+        };
+        let stands = self.list_shown.between(now).is_some_and(|(old, new)| power(old).is_some() && power(old) == power(new));
+        (seen, if stands { 1.0 } else { seen })
+    }
+
     /// A detail's head: its name, and a radio's switch at the right when it has one.
     fn detail_head(&self, title: String, radio: Option<(RadioKind, RadioPower)>, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let (title_seen, switch_seen) = self.head_seen();
         let switch = radio.map(|(kind, power)| {
             let me = cx.entity().downgrade();
             let id: ElementId = match kind {
@@ -1652,8 +1939,8 @@ impl CcView {
             .px(px(8.))
             .items_center()
             .justify_between()
-            .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-            .children(switch)
+            .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).opacity(title_seen).child(title))
+            .children(switch.map(|s| div().flex_shrink_0().opacity(switch_seen).child(s)))
             .into_any_element()
     }
 
@@ -1681,10 +1968,10 @@ impl CcView {
             .border_1()
             .border_color(transparent_black())
             .text_sm()
-            .child(div().w(px(14.)).flex_shrink_0().children(icon.map(|i| Icon::new(i).size(px(14.)).text_color(look.pal.text().hsla()))))
+            .child(div().w(px(14.)).flex_shrink_0().children(icon.map(|i| Icon::new(i).size(icon::SM).text_color(look.pal.text().hsla()))))
             .child(body)
             .children(note.map(|n| div().flex_shrink_0().text_xs().text_color(secondary).child(n)))
-            .children(mark.map(|m| Icon::new(m).size(px(12.)).flex_shrink_0().text_color(secondary)));
+            .children(mark.map(|m| Icon::new(m).size(icon::XS).text_color(secondary)));
         match click {
             Some(click) => {
                 let stop = self.stop(id.0, id.1, cx);
@@ -1703,6 +1990,13 @@ impl CcView {
     /// A line of a detail that says why there is no list (the radio is off, nothing was found).
     fn detail_line(&self, text: &'static str, look: &Look) -> AnyElement {
         div().h(px(cc_model::DETAIL_ROW_H)).flex_shrink_0().px(px(8.)).flex().items_center().text_sm().text_color(look.pal.text_secondary().hsla()).child(div().truncate().child(text)).into_any_element()
+    }
+
+    /// [`Self::detail_line`] for a sentence: two rows tall (`detail_rows` counts them), wrapped. On one line the end was cut off, and in
+    /// Polish that was the part that says what the permission is for (issue 3543).
+    fn detail_note(&self, text: &'static str, look: &Look) -> AnyElement {
+        let words = div().flex_1().min_w_0().line_clamp(2).child(text);
+        div().h(px(2.0 * cc_model::DETAIL_ROW_H)).flex_shrink_0().px(px(8.)).flex().items_center().text_sm().text_color(look.pal.text_secondary().hsla()).child(words).into_any_element()
     }
 
     /// The last row of a detail: the way to Windows' own page for it.
@@ -1724,30 +2018,181 @@ impl CcView {
         (self.detail_head(t!("Çıkış aygıtları").to_string(), None, look, cx), rows)
     }
 
-    /// The mixer: every program that plays now, with a slider for its own level (Windows' volume mixer, here), then Windows' own
-    /// page for it. It has a button of its own on the sound card: under the output devices, where it first stood, it was two clicks
-    /// and a scroll away (issue 22: "Is it possible to make selection of sound apps more comfortable? with one click").
-    fn detail_mixer(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
+    /// The mixer: a section for the default device and every other one a program plays on, as in EarTrumpet's flyout (its name, its own slider), and under it every
+    /// program that plays on that device with a slider for its own level there (Windows' volume mixer, here), then Windows' own page
+    /// for it. It has a button of its own on the sound card: under the output devices, where it first stood, it was two clicks and a
+    /// scroll away (issue 22: "Is it possible to make selection of sound apps more comfortable? with one click").
+    fn detail_mixer(
+        &self,
+        panel_width: f32,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, Vec<AnyElement>) {
         let mut rows = Vec::new();
+        let slider_width = mixer_slider_width(panel_width);
         if self.mixer.is_empty() {
             rows.push(self.detail_line(t!("Şu an ses çalan uygulama yok"), look));
         }
-        for (i, app) in self.mixer.iter().enumerate() {
+        let secondary = look.pal.text_secondary().hsla();
+        let mut slot = 0;
+        for (i, dev) in self.mixer.iter().enumerate() {
+            // the section's head: the device's name, and which one Windows plays to
             rows.push(
                 h_flex()
                     .h(px(cc_model::DETAIL_ROW_H))
                     .flex_shrink_0()
-                    .px(px(8.))
-                    .gap(px(8.))
+                    .px(px(MIXER_ROW_PAD))
+                    .gap(px(MIXER_ROW_GAP))
                     .items_center()
-                    .text_sm()
-                    .child(div().w(px(MIXER_NAME_W)).flex_shrink_0().truncate().child(app.name.clone()))
-                    .child(self.slider_of(SL_APP + i, self.mixer_level(app), MIXER_SLIDER_W, look, cx))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(dev.name.clone()))
+                    .children(dev.default.then(|| div().flex_shrink_0().text_xs().text_color(secondary).child(t!("Varsayılan"))))
                     .into_any_element(),
             );
+            // its own level, by a speaker that shows it
+            let (frac, muted) = (self.mixer_level(dev, None, cx), self.mixer_muted(dev, None, cx));
+            let glyph = audio::glyph(&audio::AudioSnapshot { available: true, volume: frac, muted, ..Default::default() });
+            let speaker = Icon::new(cc_model::volume_icon(glyph)).size(px(MIXER_ICON * 0.85)).text_color(look.pal.text().hsla());
+            let tip: SharedString = dev.name.clone().into();
+            rows.push(self.mixer_row(slot, ("cc-mixer-device", i), speaker.into_any_element(), tip, frac, muted, slider_width, look, cx));
+            slot += 1;
+            // then every program that plays on it
+            for app in &dev.apps {
+                let (frac, muted) = (self.mixer_level(dev, Some(app), cx), self.mixer_muted(dev, Some(app), cx));
+                let tip: SharedString = if app.system { t!("Sistem sesleri").into() } else { app.name.clone().into() };
+                let picture = self.mixer_picture(app, look, cx);
+                rows.push(self.mixer_row(slot, ("cc-mixer-app", slot), picture, tip, frac, muted, slider_width, look, cx));
+                slot += 1;
+            }
         }
         rows.push(self.detail_link("cc-mixer-settings", t!("Ses ayarları"), "ms-settings:apps-volume", look, cx));
         (self.detail_head(t!("Uygulama sesleri").to_string(), None, look, cx), rows)
+    }
+
+    /// One slider's row of the mixer: its picture (named by its tooltip), the slider, the level in per cent (a crossed speaker while
+    /// it is muted).
+    #[allow(clippy::too_many_arguments)]
+    fn mixer_row(&self, slot: usize, id: (&'static str, usize), picture: AnyElement, tip: SharedString, frac: f32, muted: bool, slider_width: f32, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let secondary = look.pal.text_secondary().hsla();
+        let value = if muted {
+            Icon::new(L::VolumeX).size(icon::XS).text_color(secondary).into_any_element()
+        } else {
+            div().text_xs().text_color(secondary).child(((frac * 100.0).round() as i32).to_string()).into_any_element()
+        };
+        h_flex()
+            .h(px(cc_model::DETAIL_ROW_H))
+            .flex_shrink_0()
+            .px(px(MIXER_ROW_PAD))
+            .gap(px(MIXER_ROW_GAP))
+            .items_center()
+            .child(
+                div()
+                    .id(id)
+                    .size(px(MIXER_ICON))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
+                    .child(picture),
+            )
+            .child(self.slider_of(SL_APP + slot, frac, slider_width, look, cx))
+            .child(h_flex().w(px(MIXER_VALUE_W)).flex_shrink_0().justify_end().child(value))
+            .into_any_element()
+    }
+
+    /// A program's icon in the mixer: its package's logo or its file's icon, loaded as the dock loads its own (`icons.rs`), a box with
+    /// its first letter until it has come or when there is none; the system's own sounds are a speaker.
+    fn mixer_picture(&self, app: &MixerApp, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let Some(src) = mixer_icon_source(app) else {
+            return Icon::new(L::Volume2).size(px(MIXER_ICON * 0.85)).text_color(look.pal.text().hsla()).into_any_element();
+        };
+        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let px_size = (MIXER_ICON * scale.max(1.0)).ceil() as u32;
+        let key = mixer_icon_key(&src, px_size);
+        if let Some(img) = self.icons.borrow().get(&key) {
+            return gpui::img(img).size(px(MIXER_ICON)).into_any_element();
+        }
+        if self.icons.borrow_mut().start_loading(&key, Instant::now()) {
+            cx.spawn(async move |this, cx| {
+                let srcs = vec![src];
+                let bgra = cx.background_executor().spawn(async move { icons::load_bgra(&srcs, px_size) }).await;
+                let retry = this.update(cx, |me, cx| {
+                    let retry = me.icons.borrow_mut().finish(&key, bgra.and_then(icons::to_image), Instant::now());
+                    cx.notify();
+                    retry
+                });
+                if matches!(retry, Ok(true)) {
+                    cx.background_executor().timer(icons::RETRY_AFTER).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+        }
+        div()
+            .size(px(MIXER_ICON))
+            .rounded(px(MIXER_ICON * 0.24))
+            .bg(look.pal.placeholder_fill().hsla())
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(MIXER_ICON * 0.5))
+            .child(super::plan::initial(&app.name))
+            .into_any_element()
+    }
+
+    /// The rows the Wi-Fi list has now; `None` while it is no list (the radio is off, the location permission is missing).
+    fn wifi_rows_now(&self, cx: &App) -> Option<Vec<WifiRow>> {
+        let w = self.wifi_now()?;
+        if w.power != RadioPower::On || w.listing == Listing::Denied {
+            return None;
+        }
+        if w.networks.is_empty() {
+            return Some(vec![WifiRow::Searching]);
+        }
+        let sign_in = wants_sign_in(cx);
+        let connected_icon = cc_model::wifi_icon(&w, cx.try_global::<SysState>().and_then(|s| s.network.as_ref()));
+        let row = |n: &wifi::Network| {
+            let joining = self.joining.as_ref().is_some_and(|(s, at)| *s == n.ssid && at.elapsed() < JOIN_WAIT);
+            let portal = n.connected && sign_in;
+            let note = if portal {
+                Some(t!("Eylem gerekiyor"))
+            } else if n.connected {
+                Some(t!("Bağlı"))
+            } else if joining {
+                Some(t!("Bağlanıyor…"))
+            } else if n.known() {
+                Some(t!("Kayıtlı"))
+            } else {
+                None
+            };
+            // (the mark at the right: a way out to the browser for a network that wants a sign-in, else the lock of one with a password)
+            let mark = if portal { Some(L::ExternalLink) } else { n.needs_password().then_some(L::Lock) };
+            let icon = if n.connected { connected_icon } else { cc_model::signal_icon(n.bars) };
+            WifiRow::Network { ssid: n.ssid.clone(), icon, note, mark }
+        };
+        Some(w.networks.iter().map(row).collect())
+    }
+
+    /// Gives the list's motion the rows of this frame. While a password is asked for the field stands between the rows: they
+    /// change at once then, as they do without animations.
+    fn sync_wifi_rows(&mut self, now: u64, cx: &App) {
+        let seen = self.detail_now() == Some(Detail::Wifi) || self.list_shown.seen(now).is_some_and(|(d, _)| d == Detail::Wifi);
+        let rows = if seen { self.wifi_rows_now(cx) } else { None };
+        match rows {
+            Some(rows) => self.wifi_rows.set(rows, WifiRow::ssid, now, crate::settings::animations() && self.wifi_asking.is_none()),
+            None => self.wifi_rows.clear(),
+        }
+    }
+
+    /// One row of the Wi-Fi list, at place `i`; without a place it is gone and only fading, and a click does nothing.
+    fn wifi_row(&self, row: &WifiRow, i: Option<usize>, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let WifiRow::Network { ssid, icon, note, mark } = row else {
+            return self.detail_line(t!("Ağlar aranıyor…"), look);
+        };
+        let name = ssid.clone();
+        let click = i.map(|_| Rc::new(move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.choose_network(&name, window, cx)) as RowClick);
+        let id = i.map_or(("cc-wifi-gone", 0), |i| ("cc-wifi-net", i));
+        self.detail_row(id, Some(*icon), ssid.clone(), note.map(str::to_string), *mark, look, click, cx)
     }
 
     /// Wi-Fi: its switch, the networks in range (see `choose_network` for what a click does), Windows' Wi-Fi page.
@@ -1759,35 +2204,46 @@ impl CcView {
             RadioPower::Off => rows.push(self.detail_line(t!("Wi-Fi kapalı"), look)),
             RadioPower::On if w.listing == Listing::Denied => {
                 // (the names of the networks in range are location data to Windows: with location off it does not give them)
-                rows.push(self.detail_line(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
+                rows.push(self.detail_note(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
                 rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
             }
-            RadioPower::On if w.networks.is_empty() => rows.push(self.detail_line(t!("Ağlar aranıyor…"), look)),
             RadioPower::On => {
-                for (i, n) in w.networks.iter().enumerate() {
-                    let joining = self.joining.as_ref().is_some_and(|(s, at)| *s == n.ssid && at.elapsed() < JOIN_WAIT);
-                    let note = if n.connected {
-                        Some(t!("Bağlı"))
-                    } else if joining {
-                        Some(t!("Bağlanıyor…"))
-                    } else if n.known() {
-                        Some(t!("Kayıtlı"))
-                    } else {
-                        None
-                    };
-                    let ssid = n.ssid.clone();
-                    let click: RowClick = Rc::new(move |this, window, cx| this.choose_network(&ssid, window, cx));
-                    rows.push(self.detail_row(("cc-wifi-net", i), Some(cc_model::signal_icon(n.bars)), n.ssid.clone(), note.map(str::to_string), n.needs_password().then_some(L::Lock), look, Some(click), cx));
-                    // the network whose password is asked for: the field, right under its row
-                    if self.wifi_asking.as_deref() == Some(n.ssid.as_str()) {
-                        rows.extend(self.wifi_password_row(look, cx));
-                        rows.push(self.wifi_auto_row(look, cx));
+                let now = self.now_ms();
+                if self.wifi_rows.settled(now) {
+                    for d in self.wifi_rows.drawn(now) {
+                        rows.push(self.wifi_row(d.row, d.index, look, cx));
+                        // the network whose password is asked for: the field, right under its row
+                        if self.wifi_asking.is_some() && self.wifi_asking == d.row.ssid() {
+                            rows.extend(self.wifi_password_row(look, cx));
+                            rows.push(self.wifi_auto_row(look, cx));
+                        }
                     }
+                } else {
+                    // (every row at its own place, cut off where the list ends now: the rows under it stand there and never lie over one)
+                    let mut list = div().relative().w_full().h(px(self.wifi_rows.height(now) * self.wifi_row_h)).flex_shrink_0().overflow_hidden();
+                    for d in self.wifi_rows.drawn(now) {
+                        let row = self.wifi_row(d.row, d.index, look, cx);
+                        list = list.child(div().absolute().left_0().right_0().top(px(d.y * self.wifi_row_h)).opacity(d.opacity).child(row));
+                    }
+                    rows.push(list.into_any_element());
                 }
             }
         }
+        // a scan by hand: the list is scanned when it opens and Windows scans now and then, but a network just switched on (a phone's
+        // hotspot) showed only after closing and opening the list again (Discord, 2026-12-14)
+        if w.power == RadioPower::On && w.listing != Listing::Denied {
+            let click: RowClick = Rc::new(|this, _, cx| {
+                if let Some(live) = &this.live {
+                    live.wifi.scan();
+                }
+                cx.notify();
+            });
+            rows.push(self.detail_row(("cc-wifi-rescan", 0), Some(L::RotateCw), t!("Ağları yeniden ara").to_string(), None, None, look, Some(click), cx));
+        }
         rows.push(self.detail_link("cc-wifi-settings", t!("Wi-Fi ayarları"), "ms-settings:network-wifi", look, cx));
-        (self.detail_head(cc_model::wifi_title(&w), Some((RadioKind::WiFi, w.power)), look, cx), rows)
+        // (no "Wi-Fi 6E" / "Bluetooth 5.4" in the tiles and their headings: the user, 2026-12-15, take the versions out; the
+        // reading stays in `cc_model` for a later use)
+        (self.detail_head("Wi-Fi".into(), Some((RadioKind::WiFi, w.power)), look, cx), rows)
     }
 
     /// "Connect automatically", under the password's field. The field gets the keyboard back after a press: the row takes it, and
@@ -1810,7 +2266,7 @@ impl CcView {
     fn wifi_password_row(&self, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
         let input = self.wifi_input.as_ref()?;
         let stop = self.stop("cc-wifi-join", 0, cx);
-        let (tip, mark) = if self.wifi_bad { (t!("Şifre 8-63 karakter olmalı"), gpui_kit::rgb(0xE81123).into()) } else { (t!("Bağlan"), transparent_black()) };
+        let (tip, mark) = if self.wifi_bad { (t!("Şifre 8-63 karakter olmalı"), gpui::rgb(0xE81123).into()) } else { (t!("Bağlan"), transparent_black()) };
         Some(
             h_flex()
                 .h(px(cc_model::DETAIL_ROW_H))
@@ -1832,7 +2288,7 @@ impl CcView {
                         .border_color(mark)
                         .bg(look.pal.hover_fill().hsla())
                         .text_sm()
-                        .child(crate::text_menu::input(input).appearance(false)),
+                        .child(crate::text_menu::input(input).appearance(false).font_family(super::host::dock_input_font(cx))),
                 )
                 .child(self.round_button("cc-wifi-join", L::ArrowRight, 26.0, true, look, (Some(&stop), Some(tip))).on_click(cx.listener(|this, _, window, cx| this.submit_wifi_password(window, cx))))
                 .into_any_element(),
@@ -1888,7 +2344,7 @@ impl CcView {
             }
         }
         rows.push(self.detail_link("cc-bt-settings", t!("Bluetooth ayarları"), "ms-settings:bluetooth", look, cx));
-        (self.detail_head(cc_model::bluetooth_title(&b), Some((RadioKind::Bluetooth, b.power)), look, cx), rows)
+        (self.detail_head("Bluetooth".into(), Some((RadioKind::Bluetooth, b.power)), look, cx), rows)
     }
 
     /// The connection that is not Wi-Fi (the cable): its state and the machine's address on it, Windows' network page.
@@ -1908,67 +2364,96 @@ impl CcView {
     }
 
     /// The elements of one section (a detail's card is not one of them: `render_area`).
-    fn section(&self, s: Section, look: &Look, words: Words, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn section(
+        &self,
+        s: Section,
+        panel_width: f32,
+        look: &Look,
+        words: Words,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         match s {
             Section::InUse => vec![self.render_in_use(look, words)],
             Section::Tiles(_) => self.render_tiles(look, words, cx),
             Section::Media => self.render_media(look, words, cx).into_iter().collect(),
-            Section::Sound => self.render_sound(look, words, cx).into_iter().collect(),
-            Section::Brightness(_) => self.render_brightness(look, cx).into_iter().collect(),
-            Section::Bottom => vec![self.render_bottom(look, words, cx)],
+            Section::Sound => self.render_sound(panel_width, look, words, cx).into_iter().collect(),
+            Section::Brightness(_) => self.render_brightness(panel_width, look, cx).into_iter().collect(),
+            Section::Bottom => vec![self.render_bottom(panel_width, look, words, cx)],
             Section::Detail(..) => Vec::new(),
         }
     }
 
-    /// The place a detail opens out in, at `t` of its way (0 folded, 1 open, a little past either while the spring swings): the
+    /// The place a detail opens out in at `now` ms (0 folded, 1 open, a little past either while the spring swings): the
     /// cards it takes the place of, fading, and over them its card, growing out of the edge that stays.
-    fn render_area(&self, area: &Area, t: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+    fn render_area(&self, area: &Area, now: u64, panel_width: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.unfold.value(now);
         let (place_h, card_h) = (area.place(t), area.card(t));
         // (a place that takes the place of nothing brings its gap with it as it opens: `Area::spare_gap`)
         let mut place = div().relative().w_full().h(px(place_h)).mt(px(-area.spare_gap(t))).flex_shrink_0();
         // (once it is fully out the cards under it are not built at all: nothing of them is seen, and nothing of them is a stop)
-        if !(self.unfold.opening() && self.unfold.settled(self.now_ms())) {
-            // The cards it takes the place of stand where they stood (measured from the edge that stays) and are seen only in the
-            // part of the place the card has not reached: the card wipes over them, the two are never drawn through each other
-            // (a card is a sheet of glass, not a lid). They fade as they go.
-            let top = if area.upwards { place_h - area.room } else { -card_h.min(place_h) };
-            let mut under = v_flex().absolute().left_0().right_0().top(px(top)).gap(px(cc_model::GAP)).opacity((1.0 - t).clamp(0.0, 1.0));
+        if !(self.unfold.opening() && self.unfold.settled(now)) {
+            // Anchor the covered cards to the fixed edge of the area so their position never rounds by 1 px as `place_h` animates (issue 3295).
+            let mut under = v_flex().absolute().left_0().right_0().gap(px(cc_model::GAP)).opacity((1.0 - t).clamp(0.0, 1.0));
+            under = if area.upwards { under.top_0() } else { under.bottom_0() };
             for s in &area.covered {
-                under = under.children(self.section(*s, look, words, cx));
+                under = under.children(self.section(*s, panel_width, look, words, cx));
             }
-            let mut seen = div().absolute().left_0().right_0().h(px((place_h - card_h).max(0.0))).overflow_hidden();
+            let mut seen = div().absolute().left_0().right_0().h(px((area.room - card_h).max(0.0))).overflow_hidden();
             seen = if area.upwards { seen.top_0() } else { seen.bottom_0() };
-            place = place.child(seen.child(under));
+            let mut anchor = div().absolute().left_0().right_0().h(px(area.room));
+            anchor = if area.upwards { anchor.bottom_0() } else { anchor.top_0() };
+            place = place.child(anchor.child(seen.child(under)));
         }
         // (the card takes the pointer: what is under it is not pressed through it)
         let mut card = div().absolute().left_0().right_0().occlude().opacity((t * 2.5).clamp(0.0, 1.0));
         card = if area.upwards { card.bottom_0() } else { card.top_0() };
-        place.child(card.child(self.render_detail(area.kind, area.card(t), look, words, cx))).into_any_element()
+        place.child(card.child(self.render_detail(area.kind, area.card(t), panel_width, look, words, cx))).into_any_element()
     }
 
-    /// What is opened out, as one card of `height`: its head, and its rows, which scroll when they are more than fit.
-    fn render_detail(&self, kind: Detail, height: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+    /// What is opened out, as one card of `height`.
+    fn render_detail(
+        &self,
+        kind: Detail,
+        height: f32,
+        panel_width: f32,
+        look: &Look,
+        words: Words,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let card = self.card(look).h(px(height)).flex_shrink_0().p(px(cc_model::DETAIL_PAD)).flex().flex_col().overflow_hidden();
+        let now = self.now_ms();
+        if kind.upwards() || self.list_shown.settled(now) {
+            return card.children(self.detail_parts(kind, panel_width, look, words, cx)).into_any_element();
+        }
+        // one tile's list takes the place of another's: the old one goes first, and a click does not reach it any more
+        let (shown, seen) = self.list_shown.seen(now).unwrap_or((kind, 1.0));
+        let [head, rows] = self.detail_parts(shown, panel_width, look, words, cx);
+        card.relative()
+            .child(head)
+            .child(div().flex_1().min_h_0().flex().flex_col().opacity(seen).child(rows))
+            .children(self.list_shown.leaving(now).then(|| div().absolute().inset_0().occlude()))
+            .into_any_element()
+    }
+
+    /// What stands in a detail's card: its head, and its rows, which scroll when they are more than fit.
+    fn detail_parts(&self, kind: Detail, panel_width: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> [AnyElement; 2] {
         let (head, rows) = match kind {
             Detail::Outputs => self.detail_outputs(look, cx),
             Detail::Inputs => self.detail_inputs(look, cx),
-            Detail::Mixer => self.detail_mixer(look, cx),
+            Detail::Mixer => self.detail_mixer(panel_width, look, cx),
             Detail::Wifi => self.detail_wifi(look, cx),
             Detail::Bluetooth => self.detail_bluetooth(look, words, cx),
             Detail::Network => self.detail_network(look, words, cx),
         };
-        self.card(look)
-            .h(px(height))
-            .flex_shrink_0()
-            .p(px(cc_model::DETAIL_PAD))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(head)
-            .child(v_flex().id(("cc-detail", kind as usize)).flex_1().min_h_0().overflow_y_scroll().children(rows))
-            .into_any_element()
+        [head, v_flex().id(("cc-detail", kind as usize)).flex_1().min_h_0().overflow_y_scroll().children(rows).into_any_element()]
     }
 
-    fn render_brightness(&self, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_brightness(
+        &self,
+        panel_width: f32,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let screens: Vec<(usize, BrightnessSnapshot)> = self.brightness.iter().copied().enumerate().filter(|(_, b)| b.available).collect();
         if screens.is_empty() {
             return None;
@@ -1979,8 +2464,9 @@ impl CcView {
         // the display that has the slider: the one last pressed while it answers, else the first
         let open = if screens.iter().any(|(i, _)| *i == self.bright_swap.open()) { self.bright_swap.open() } else { screens[0].0 };
         let moving = self.bright_swap.open() == open;
-        let open_w = cc_model::open_width(screens.len(), cc_model::CARD_INNER);
-        let slider_w = cc_model::open_slider(open_w);
+        let inner_width = cc_model::card_inner_width(panel_width);
+        let open_w = cc_model::open_width(screens.len(), inner_width);
+        let slider_w = cc_model::open_slider(open_w, inner_width);
         let mut row = h_flex().h(px(cc_model::HEAD)).gap(px(cc_model::ROW_GAP)).items_center();
         for (i, b) in screens {
             let is_open = i == open;
@@ -2011,7 +2497,7 @@ impl CcView {
                     .on_click(cx.listener(move |this, _, _, cx| this.press_screen(i, cx)))
                     .into_any_element()
             } else {
-                div().size(px(cc_model::HEAD)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(L::Sun).size(px(16.)).text_color(look.pal.text().hsla())).into_any_element()
+                div().size(px(cc_model::HEAD)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(L::Sun).size(icon::MD).text_color(look.pal.text().hsla())).into_any_element()
             };
             let mut item = h_flex().w(px(cc_model::swap_width(share, open_w))).h_full().flex_shrink_0().gap(px(cc_model::ROW_GAP)).items_center().overflow_hidden().child(head);
             if share > 0.02 {
@@ -2024,9 +2510,17 @@ impl CcView {
 
     /// The bottom row: the quick buttons at the left (lit while the thing is on, each with its name under the pointer), the panel's
     /// own three at the right. All of one size, which gets smaller when the user shows more buttons than fit at the full one.
-    fn render_bottom(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+    fn render_bottom(
+        &self,
+        panel_width: f32,
+        look: &Look,
+        words: Words,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (state, quick) = (self.quick_state(), self.quick_now(cx));
-        let (size, gap) = cc_model::bottom_buttons(quick.len() + 3, cc_model::WIDTH - 2.0 * cc_model::PAD);
+        // (where rustyfiles is the shell there is no Explorer, and nothing that would answer Win+A)
+        let windows = self.windows_shell && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_cc_windows_button);
+        let (size, gap) = cc_model::bottom_buttons(quick.len() + 3 + usize::from(windows), (panel_width - 2.0 * cc_model::PAD).max(0.0));
         let mut left = h_flex().gap(px(gap)).items_center();
         for q in quick {
             let stop = self.stop("cc-quick", q as usize, cx);
@@ -2036,9 +2530,16 @@ impl CcView {
             );
         }
         let (focus, snip_focus, edit_focus) = (self.stop("cc-gear", 0, cx), self.stop("cc-snip", 0, cx), self.stop("cc-edit", 0, cx));
+        let windows_focus = windows.then(|| self.stop("cc-windows", 0, cx));
         let right = h_flex()
             .gap(px(gap))
             .items_center()
+            .when_some(windows_focus, |d, focus| {
+                d.child(
+                    self.round_button("cc-windows", L::PanelRight, size, false, look, (Some(&focus), Some(t!("Windows hızlı ayarları"))))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_windows_panel(cx))),
+                )
+            })
             .child(
                 self.round_button("cc-edit", L::SlidersHorizontal, size, false, look, (Some(&edit_focus), Some(t!("Paneli düzenle"))))
                     .on_click(cx.listener(|this, _, _, cx| this.open_edit(cx))),
@@ -2059,18 +2560,20 @@ struct Look {
 }
 
 /// The picture GPUI draws from decoded BGRA pixels (the bytes were cut down on the media thread; this only wraps them).
-fn art_image(a: &Artwork) -> Option<Arc<RenderImage>> {
+pub(crate) fn art_image(a: &Artwork) -> Option<Arc<RenderImage>> {
     let buf = image::RgbaImage::from_raw(a.size, a.size, a.bgra.clone())?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+/// The Wi-Fi in use wants a sign-in on its own page before it lets anything through (`Reach::SignIn`).
+fn wants_sign_in(cx: &App) -> bool {
+    sysstate::network(cx).is_some_and(|n| matches!(n.link, Link::WiFi { .. }) && n.reach == network::Reach::SignIn)
 }
 
 /// Opens a Windows page (`ms-settings:...`) through the shell, on the one shell thread and from a thread that may wait for it.
 fn open_uri(uri: &'static str) {
     std::thread::spawn(move || {
-        let ok = rf_win::sta::call(Duration::from_secs(15), move || rf_win::shell::open(Path::new(uri))).and_then(Result::ok);
-        if ok.is_none() {
-            log::warn!("control centre: cannot open {uri}");
-        }
+        super::panel_parts::open_now(&format!("control centre: cannot open {uri}"), move || rf_win::shell::open(Path::new(uri)));
     });
 }
 
@@ -2080,39 +2583,86 @@ impl Render for CcView {
         if !self.shown {
             return div().size_full().into_any_element();
         }
-        let (pal, _) = super::host::frame_palette(&self.island, window);
+        let pal = super::panel::palette(cx);
         let dark = pal.mix < 0.5;
         // the app's own palette for the tone: its accent (lifted on dark, as everywhere in the app) and the text colour that goes on it
-        let theme = if dark { ThemePalette::dark() } else { ThemePalette::light() };
+        let theme = if super::look::follows_app_theme() {
+            super::look::app_theme(dark)
+        } else if dark {
+            ThemePalette::dark()
+        } else {
+            ThemePalette::light()
+        };
         let look = Look { pal, theme, accent: theme.accent, on_accent: theme.accent_text };
         let words = Words::current();
         // The island's glass is growing into this panel (the setting "Paneller adalardan büyüyerek açılsın"): the motion decides what is
         // seen (the glass's shape, the content's opacity) and the panel's own 120 ms easing stays out of it (`grow_host.rs`).
-        let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, cx);
+        let grown = super::grow_host::view_frame(PanelId::CONTROL_CENTRE, window, cx);
+        let panel_width = grown.map_or(f32::from(window.viewport_size().width), |frame| frame.area[2]).max(0.0);
         let fill = glass_watch::dock_panel_fill(dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
             (Some((t, opening)), None) => geo::frame(t.elapsed().as_millis() as u32, opening, crate::settings::animations()),
         };
-        if !frame.done || grown.is_some_and(|g| g.moving) {
+        let now = self.now_ms();
+        if grown.is_none() {
+            self.refit(cx);
+        }
+        self.wifi_row_h = row_height(cc_model::DETAIL_ROW_H, window.scale_factor());
+        match self.detail_now() {
+            Some(d) if !d.upwards() => self.list_shown.set(d, now, crate::settings::animations()),
+            _ => self.list_shown.clear(),
+        }
+        self.sync_wifi_rows(now, cx);
+        if !frame.done || grown.is_some_and(|g| g.moving) || !self.unfold.settled(now)
+            || !self.sound_swap.settled(now) || !self.bright_swap.settled(now) || !self.wifi_rows.settled(now) || !self.list_shown.settled(now)
+        {
             window.request_animation_frame();
         }
 
         let mut body = v_flex().size_full().p(px(cc_model::PAD)).gap(px(cc_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px));
-        let layout = cc_model::layout(&self.shown_now(cx));
-        for s in layout.before {
-            body = body.children(self.section(s, &look, words, cx));
+        let shown = self.shown_now(cx);
+        let mut layout = cc_model::layout(&shown);
+        // (the next list has fewer rows or more: its card goes there with the glass, and nothing above it jumps)
+        if let (Some(area), Some(g)) = (&mut layout.area, grown.filter(|g| g.moving))
+            && self.unfold.opening()
+            && self.unfold.settled(now)
+        {
+            area.go_with_the_glass(cc_model::height_at(&shown, 1.0) - g.area[3]);
+        }
+        // Grown panels anchor to the island below, so bottom-aligning `body` keeps the lower cards stationary without flipping alignment between closed and open details (issue 3295).
+        if grown.is_some() {
+            body = body.justify_end();
+        }
+        // (with a detail out the place it opens in does the moving: `render_area`)
+        let short = grown.filter(|g| g.moving && layout.area.is_none()).map_or(0.0, |g| cc_model::height_at(&shown, 0.0) - g.area[3]);
+        for p in cc_model::parts(&self.rest, &layout.before, short) {
+            match p {
+                Part::Section { section, hidden, .. } if hidden <= 0.0 => body = body.children(self.section(section, panel_width, &look, words, cx)),
+                Part::Section { section, hidden, of } => {
+                    let h = cc_model::section_height(&section) - hidden;
+                    let seen = if of > 0.0 { 1.0 - hidden / of } else { 1.0 };
+                    let cards = v_flex().gap(px(cc_model::GAP)).children(self.section(section, panel_width, &look, words, cx));
+                    body = body.child(div().flex_shrink_0().h(px(h.max(0.0))).mt(px(h.min(0.0))).overflow_hidden().opacity(seen).child(cards));
+                }
+                Part::Gone(h) => body = body.child(div().flex_shrink_0().h(px(h)).mt(px(-cc_model::GAP))),
+            }
+        }
+        if grown.is_none_or(|g| !g.moving) {
+            self.rest = layout.before;
         }
         if let Some(area) = &layout.area {
-            body = body.child(self.render_area(area, self.unfold.value(self.now_ms()), &look, words, cx));
+            body = body.child(self.render_area(area, now, panel_width, &look, words, cx));
         }
         for s in layout.after {
-            body = body.children(self.section(s, &look, words, cx));
+            body = body.children(self.section(s, panel_width, &look, words, cx));
         }
+        let font = super::host::dock_font(cx);
         div()
             .id("control-centre")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             // (an ordinary panel paints its fill over its whole window; a growing one over the glass's rectangle of the moment)
             .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
@@ -2140,5 +2690,42 @@ impl Render for CcView {
                 None => body.into_any_element(),
             })
             .into_any_element()
+    }
+}
+
+/// Settings › Dock › "Play a sound when the volume changes" (off: Windows 11's own slider is silent; PR 1435).
+fn volume_preview_wanted(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_volume_preview_sound)
+}
+
+// Dragging can repaint the whole panel several times within one displayed percentage.
+fn slider_label(fraction: f32, last: &mut Option<(i32, SharedString)>) -> SharedString {
+    let percent = (fraction * 100.).round() as i32;
+    if let Some((old, label)) = last && *old == percent {
+        return label.clone();
+    }
+    let label: SharedString = format!("{percent} %").into();
+    *last = Some((percent, label.clone()));
+    label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MIXER_MIN_SLIDER_W, MIXER_SLIDER_W, cc_model, mixer_slider_width};
+
+    #[test]
+    fn slider_hint_tracks_the_rounded_level_in_both_directions() {
+        let mut last = None;
+        for (fraction, expected) in [(0., "0 %"), (0.496, "50 %"), (0.504, "50 %"), (1., "100 %"), (0.25, "25 %")] {
+            assert_eq!(super::slider_label(fraction, &mut last).as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn mixer_slider_width_tracks_the_current_panel_width_between_icon_and_value() {
+        assert_eq!(mixer_slider_width(cc_model::WIDTH), MIXER_SLIDER_W);
+        assert_eq!(mixer_slider_width(544.0), 424.0);
+        assert_eq!(mixer_slider_width(656.0), 536.0);
+        assert_eq!(mixer_slider_width(120.0), MIXER_MIN_SLIDER_W);
     }
 }

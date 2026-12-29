@@ -18,32 +18,35 @@
 //! the setting has to stay on for the next sign-in. A crash leaves auto-hide on, which
 //! is harmless (the taskbar still slides up at the screen's edge) and is undone the next time the hide is turned off.
 //!
-//! The change goes through `SHAppBarMessage(ABM_SETSTATE)`, as the Settings app's switch does (Explorer keeps it in its own
-//! `StuckRects3` value); it sends a message to Explorer, so it is never called on an interface thread.
+//! The change goes directly to Explorer's taskbar window (`ABM_SETSTATE`), as the Settings app's switch does (Explorer keeps it in
+//! its own `StuckRects3` value); it sends a message to Explorer, so it is never called on an interface thread.
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::UI::Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
-use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
-use windows::core::w;
+use windows::Win32::UI::Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE};
 
 /// The note of the user's own value, in the settings folder.
 pub const NOTE_FILE: &str = "taskbar-autohide-before";
+/// Command-line flag used by `rustyfiles-shellguard.exe --beside-guard` after a killed Dock to restore the noted value (issue 4697).
+pub const RELEASE_ARG: &str = "--release-taskbar-autohide";
 
-/// Whether Explorer's auto-hide is on now (`None` without Explorer's taskbar).
+/// Whether Explorer's auto-hide is on now (`None` without Explorer's taskbar or if Explorer did not answer in time).
+///
+/// WHY DIRECT TO EXPLORER (issue 777): `FindWindowW("Shell_TrayWnd")` + `SHAppBarMessage` lands on our own tray host's window
+/// once it is running (the first `Shell_TrayWnd` in this process), which lost `ABM_GETSTATE`/`ABM_SETSTATE` and logged
+/// "taskbar auto-hide: could not be turned on". Sending straight to Explorer's own taskbar window also returns `None` cleanly in
+/// shell mode when Explorer is not running.
 pub fn get() -> Option<bool> {
-    let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok()?;
-    let mut d = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: tray, ..Default::default() };
-    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut d) } as u32;
+    let state = crate::dock::system::explorer_state_message(ABM_GETSTATE, 0)? as u32;
     Some(state & ABS_AUTOHIDE != 0)
 }
 
 /// Turns Explorer's auto-hide on or off (keeping "always on top", which every Windows since 7 forces anyway).
 pub fn set(on: bool) -> bool {
-    let Ok(tray) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }) else { return false };
-    let mut d = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: tray, ..Default::default() };
-    d.lParam = windows::Win32::Foundation::LPARAM((if on { ABS_AUTOHIDE } else { 0 } | ABS_ALWAYSONTOP) as isize);
-    unsafe { SHAppBarMessage(ABM_SETSTATE, &mut d) };
+    let flags = (if on { ABS_AUTOHIDE } else { 0 } | ABS_ALWAYSONTOP) as isize;
+    if crate::dock::system::explorer_state_message(ABM_SETSTATE, flags).is_none() {
+        return false;
+    }
     get() == Some(on)
 }
 
@@ -57,9 +60,21 @@ pub fn noted(dir: &Path) -> Option<bool> {
 }
 
 /// The hide is wanted: the user's value is noted (only when no note is there yet, so a second engage never notes our own "on"),
-/// then auto-hide goes on. Without Explorer's taskbar nothing is done.
+/// then auto-hide goes on. Without Explorer's taskbar nothing is done. Retries briefly if Explorer is still busy at sign-in.
 pub fn engage(dir: &Path) {
-    let Some(now) = get() else { return };
+    // At sign-in Explorer can take several seconds before answering `ABM_GETSTATE`/`ABM_SETSTATE` (issue 777).
+    let mut now = None;
+    for attempt in 0..5 {
+        if let Some(v) = get() {
+            now = Some(v);
+            break;
+        }
+        if crate::shellhost::mode::detect() != crate::shellhost::ShellMode::Beside || attempt == 4 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    let Some(now) = now else { return };
     if noted(dir).is_none() && std::fs::write(note(dir), if now { "1" } else { "0" }).is_err() {
         // without a note the value could not be put back: better not to change it
         log::warn!("taskbar auto-hide: the user's value could not be noted; left as it is");
@@ -72,10 +87,23 @@ pub fn engage(dir: &Path) {
 
 /// The hide is no longer wanted: the noted value goes back and the note goes. Nothing is done without a note.
 pub fn release(dir: &Path) {
+    release_with(dir, get, set);
+}
+
+fn release_with(dir: &Path, get: impl FnOnce() -> Option<bool>, set: impl FnOnce(bool) -> bool) {
     let Some(before) = noted(dir) else { return };
-    if get().is_some() && get() != Some(before) && !set(before) {
-        log::warn!("taskbar auto-hide: the user's value could not be put back; the note is kept for the next try");
-        return;
+    match get() {
+        // Explorer did not answer, so the noted value was not put back: keep the note for the next try instead of
+        // forgetting the user's own setting while auto-hide may still be on.
+        None => {
+            log::warn!("taskbar auto-hide: Explorer did not answer; the note is kept for the next try");
+            return;
+        }
+        Some(now) if now != before && !set(before) => {
+            log::warn!("taskbar auto-hide: the user's value could not be put back; the note is kept for the next try");
+            return;
+        }
+        Some(_) => {}
     }
     let _ = std::fs::remove_file(note(dir));
 }
@@ -91,6 +119,26 @@ mod tests {
         assert_eq!(super::noted(&dir), Some(true));
         std::fs::write(dir.join(super::NOTE_FILE), "0\n").unwrap();
         assert_eq!(super::noted(&dir), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_keeps_the_note_when_explorer_does_not_answer() {
+        let dir = std::env::temp_dir().join(format!("rf-autohide-release-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(super::NOTE_FILE), "0").unwrap();
+        super::release_with(&dir, || None, |_| panic!("nothing is set without an answer"));
+        assert_eq!(super::noted(&dir), Some(false), "the user's value is still noted for the next try");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_removes_the_note_once_the_value_is_back() {
+        let dir = std::env::temp_dir().join(format!("rf-autohide-release-back-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(super::NOTE_FILE), "0").unwrap();
+        super::release_with(&dir, || Some(true), |on| !on);
+        assert_eq!(super::noted(&dir), None, "the note goes once the noted value is restored");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -144,6 +144,16 @@ impl Mods {
     pub fn ctrl(&self) -> bool {
         self.lctrl || self.rctrl
     }
+
+    pub fn clear_shift(&mut self) {
+        self.lshift = false;
+        self.rshift = false;
+    }
+
+    pub fn clear_ctrl(&mut self) {
+        self.lctrl = false;
+        self.rctrl = false;
+    }
 }
 
 /// A hook event as the chord wants it: `vk`, `scan` and `flags` from the `KBDLLHOOKSTRUCT`, `down` from the message
@@ -172,6 +182,9 @@ pub struct RawKey {
     pub flags: u32,
     pub down: bool,
     pub mods: Mods,
+    /// The event came in while the callback was busy and is told to the layer afterwards (see `hook_proc`): it passed to the system
+    /// long ago, so the layer may learn from it but must not act on it (issue 3238).
+    pub late: bool,
 }
 
 impl RawKey {
@@ -195,7 +208,7 @@ impl RawTracker {
 
     pub fn observe(&mut self, vk: u32, scan: u32, flags: u32, down: bool) -> RawKey {
         self.mods.observe(vk, down);
-        RawKey { vk, scan, flags, down, mods: self.mods }
+        RawKey { vk, scan, flags, down, mods: self.mods, late: false }
     }
 }
 
@@ -212,21 +225,21 @@ pub struct LowLevelHook {
 /// (`SeqCst`), so at least one of them sees the other: either the starter finds the id and ends the thread, or the thread finds the
 /// flag and ends itself.
 #[derive(Default)]
-struct Handshake {
+pub(crate) struct Handshake {
     id: std::sync::atomic::AtomicU32,
     abandoned: std::sync::atomic::AtomicBool,
 }
 
 impl Handshake {
     /// The hook thread has its hook and its queue. False: the starter gave up, the thread must remove its hook and end.
-    fn publish(&self, id: u32) -> bool {
+    pub(crate) fn publish(&self, id: u32) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         self.id.store(id, SeqCst);
         !self.abandoned.load(SeqCst)
     }
 
     /// The starter gives up waiting. Some(id): the thread is already up and must be told to quit; None: it will see the flag.
-    fn abandon(&self) -> Option<u32> {
+    pub(crate) fn abandon(&self) -> Option<u32> {
         use std::sync::atomic::Ordering::SeqCst;
         self.abandoned.store(true, SeqCst);
         let id = self.id.load(SeqCst);
@@ -235,7 +248,7 @@ impl Handshake {
 }
 
 /// Asks a hook thread to end (its message loop leaves on `WM_QUIT`, removes the hook and returns).
-fn post_quit(thread_id: u32) {
+pub(crate) fn post_quit(thread_id: u32) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
     unsafe {
@@ -257,6 +270,8 @@ impl Default for LowLevelHook {
 
 thread_local! {
     static CALLBACK: std::cell::RefCell<Option<OnRaw>> = const { std::cell::RefCell::new(None) };
+    /// Windows-key and Alt events that came in while the callback was busy on this thread (see `hook_proc`), to be told to the layer after it.
+    static DEFERRED: std::cell::RefCell<Vec<RawKey>> = const { std::cell::RefCell::new(Vec::new()) };
     static TRACKER: std::cell::Cell<RawTracker> = const { std::cell::Cell::new(RawTracker { mods: Mods { lshift: false, rshift: false, lctrl: false, rctrl: false } }) };
 }
 
@@ -264,6 +279,20 @@ thread_local! {
 fn async_down(vk: u32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+}
+
+/// Whether an event that arrived while the callback was busy must be told to the layer afterwards: the Windows keys and Alt, whose
+/// state the watchdog compares with the keyboard's. Our own mask key (injected 0xE8) never is.
+pub(crate) fn is_tracked_late(vk: u32, flags: u32) -> bool {
+    let own_mask = vk == 0xE8 && flags & LLKHF_INJECTED != 0;
+    !own_mask && matches!(vk, VK_LMENU | VK_RMENU | VK_MENU | 0x5B | 0x5C)
+}
+
+/// Whether an event arriving while the callback is busy (re-entered during `SendInput` of the mask key) must be deferred and
+/// replayed to the layer afterwards: all tracked keys (`is_tracked_late`), plus any physical key release so a quick shortcut key-up
+/// (such as `D` up on a fast `Win+D`) is not dropped and left stuck in the layer's swallowed-key tracking.
+pub(crate) fn is_deferred_late(vk: u32, flags: u32, down: bool) -> bool {
+    is_tracked_late(vk, flags) || (!down && flags & LLKHF_INJECTED == 0)
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
@@ -280,12 +309,40 @@ unsafe extern "system" fn hook_proc(code: i32, wp: windows::Win32::Foundation::W
             t.set(tracker);
             raw
         });
+        // (HyperIsland's watch for the volume and media keys, which cannot use raw input beside this hook: issue 2918)
+        crate::sysstatus::hyperwatch::key_from_hook(raw.vk, raw.down);
         // A callback that sends a key makes the system call this function again, on this thread, while the callback is still running
         // (and so still borrowed): that event is our own, and is passed on untouched. A callback that panics must not unwind into the
         // system: the key passes and the hook stays.
         let swallow = CALLBACK.with(|c| match c.try_borrow_mut() {
-            Ok(mut slot) => slot.as_mut().is_some_and(|f| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&raw))).unwrap_or(false)),
-            Err(_) => false,
+            Ok(mut slot) => {
+                let swallow = slot.as_mut().is_some_and(|f| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&raw))).unwrap_or(false));
+                // the events that came in meanwhile have passed already: the layer only brings its belief up to date
+                loop {
+                    let late = DEFERRED.with(|d| {
+                        let mut d = d.borrow_mut();
+                        if d.is_empty() { None } else { Some(d.remove(0)) }
+                    });
+                    let Some(mut late) = late else { break };
+                    late.late = true;
+                    if let Some(f) = slot.as_mut() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&late)));
+                    }
+                }
+                swallow
+            }
+            Err(_) => {
+                // While the callback waits inside its own SendInput (the mask key goes through every other program's hook first, and a
+                // slow one, a macro or RGB program, holds it up) the system delivers the user's NEXT keys to this function on this
+                // thread. Passing them unseen left the layer's belief about the Windows key and Alt stale (a release it never heard),
+                // the watchdog read that as a lost hook and installed it again, five times in a minute, and the layer was off for five
+                // minutes (Discord, 1.3.0-beta.1). Our own mask key still passes untouched; a Windows key or Alt event is kept and
+                // told to the layer when the callback is done.
+                if is_deferred_late(raw.vk, raw.flags, raw.down) {
+                    DEFERRED.with(|d| d.borrow_mut().push(raw));
+                }
+                false
+            }
         });
         if swallow {
             return LRESULT(1);
@@ -308,6 +365,7 @@ impl KeyFeed for LowLevelHook {
         let thread = std::thread::Builder::new().name("rf-keys-hook".into()).spawn(move || {
             CALLBACK.with(|c| *c.borrow_mut() = Some(on_raw));
             TRACKER.with(|m| m.set(RawTracker::seeded(Mods::seeded(async_down(VK_LSHIFT), async_down(VK_RSHIFT), async_down(VK_LCONTROL), async_down(VK_RCONTROL)))));
+            hook_thread_priority();
             let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0) };
             let hook = match hook {
                 Ok(h) => h,
@@ -316,6 +374,8 @@ impl KeyFeed for LowLevelHook {
                     return;
                 }
             };
+            // (raw keyboard input in this process would keep the hook from being called while a window of ours is in front: issue 2918)
+            let _up = crate::sysstatus::hyperwatch::HookUp::new();
             // the thread's queue exists before the id is handed out: a WM_QUIT posted at once is not lost
             let mut probe = MSG::default();
             unsafe {
@@ -438,6 +498,7 @@ impl CanaryHook {
         let events = self.events.clone();
         let thread = std::thread::Builder::new().name("rf-keys-canary".into()).spawn(move || {
             CANARY_EVENTS.with(|c| *c.borrow_mut() = Some(events));
+            hook_thread_priority();
             let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(canary_proc), None, 0) };
             let hook = match hook {
                 Ok(h) => h,
@@ -545,6 +606,13 @@ impl FakeFeed {
         let raw = self.tracker.observe(vk, scan, flags, down);
         self.on_raw.as_mut().is_some_and(|f| f(&raw))
     }
+
+    /// [`push_raw`](Self::push_raw) for an event the real hook would have kept until its callback was done (`RawKey::late`).
+    pub fn push_raw_late(&mut self, vk: u32, scan: u32, flags: u32, down: bool) -> bool {
+        let mut raw = self.tracker.observe(vk, scan, flags, down);
+        raw.late = true;
+        self.on_raw.as_mut().is_some_and(|f| f(&raw))
+    }
 }
 
 impl KeyFeed for FakeFeed {
@@ -570,6 +638,37 @@ mod tests {
     use super::super::chord::Effect;
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_windows_key_or_alt_that_came_in_during_the_callback_is_kept_but_our_mask_key_is_not() {
+        for vk in [VK_LMENU, VK_RMENU, VK_MENU, 0x5B, 0x5C] {
+            assert!(is_tracked_late(vk, 0), "{vk:#x}");
+            assert!(is_tracked_late(vk, LLKHF_INJECTED), "an injected Windows key or Alt counts too: {vk:#x}");
+        }
+        assert!(!is_tracked_late(0xE8, LLKHF_INJECTED), "the mask key is ours");
+        assert!(!is_tracked_late(VK_TAB, 0));
+    }
+
+    #[test]
+    fn physical_key_releases_during_send_input_reentry_are_deferred_but_presses_and_mask_keys_are_not() {
+        // Physical release of a shortcut key (for example D up during Win+D mask SendInput) is deferred so combo_down clears.
+        assert!(is_deferred_late(0x44 /* D */, 0, false));
+        assert!(is_deferred_late(VK_TAB, 0, false));
+        // Physical press of a non-tracked key is not deferred (it already passed to the system).
+        assert!(!is_deferred_late(0x44 /* D */, 0, true));
+        // Synthetic non-tracked releases (IME / remote input) are not deferred so they cannot clear physical tracking.
+        assert!(!is_deferred_late(0x44 /* D */, LLKHF_INJECTED, false));
+        // Our own mask key is never deferred, press or release.
+        assert!(!is_deferred_late(0xE8, LLKHF_INJECTED, true));
+        assert!(!is_deferred_late(0xE8, LLKHF_INJECTED, false));
+        // Tracked keys (Win / Alt) are still deferred on both press and release, physical or injected.
+        for vk in [VK_LMENU, VK_RMENU, VK_MENU, 0x5B, 0x5C] {
+            assert!(is_deferred_late(vk, 0, true), "{vk:#x} down");
+            assert!(is_deferred_late(vk, 0, false), "{vk:#x} up");
+            assert!(is_deferred_late(vk, LLKHF_INJECTED, true), "{vk:#x} inj down");
+            assert!(is_deferred_late(vk, LLKHF_INJECTED, false), "{vk:#x} inj up");
+        }
+    }
 
     #[test]
     fn virtual_keys_map_to_the_chords_keys() {
@@ -744,4 +843,15 @@ mod tests {
         let h = LowLevelHook::new();
         assert!(!h.running());
     }
+}
+
+/// Puts the calling thread, the one a low-level keyboard hook was installed on, at the top priority. Windows calls the hook on that
+/// thread for every key of the system and skips it when it does not answer within `LowLevelHooksTimeout`; on a machine busy with
+/// builds (2026-12-14: three compilers and their tests at once) the hook answered late, the layer took the skipped keys for a lost
+/// hook, installed it again five times within a minute and turned itself off for five minutes, Win+Shift+S with it. The callback
+/// does almost nothing, so the priority costs the machine nothing.
+pub fn hook_thread_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+    // SAFETY: the current thread's own pseudo handle.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
 }

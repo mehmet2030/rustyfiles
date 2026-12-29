@@ -3,7 +3,7 @@
 //! window is `GetShellWindow()`, which one is above it) and moves ONLY OUR OWN windows.
 //!
 //! WHAT A COVER WINDOW IS: a borderless pop-up, one per monitor, with no taskbar button and not in Alt+Tab (`WS_EX_TOOLWINDOW`), not
-//! topmost, left out of Aero Peek (so Peek keeps showing the desktop that is ours), activatable (the desktop takes the keyboard) but
+//! topmost, activatable (the desktop takes the keyboard) but
 //! activated by a press only where the pure rule says so (an icon: yes, empty space: no), and closed by nothing (Alt+F4 on the
 //! desktop does nothing here; Explorer shows its shutdown dialog, and ours comes later).
 //!
@@ -21,6 +21,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use rf_core::desktop::cover::activation;
 use rf_core::desktop::cover::geometry::{Pos, client_is_whole, cover_rect, min_max, outer_correction, pinned, refused_command, was_overruled};
@@ -28,15 +29,15 @@ use rf_core::desktop::cover::zorder::{self, Desktop, Foreground, Neighbour, PosC
 use rf_core::desktop::geom::Rect;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GW_HWNDPREV, GetClassLongPtrW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetPropW, GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     MINMAXINFO, SetPropW, WM_GETMINMAXINFO, WM_NCCALCSIZE,
-    HWND_NOTOPMOST, HWND_TOP, IsIconic, IsWindowVisible, SC_CLOSE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos,
-    WINDOWPOS, WM_CLOSE, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    HWND_NOTOPMOST, HWND_TOP, IsIconic, IsWindowVisible, SC_CLOSE, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos,
+    WINDOWPOS, WM_CLOSE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_MOVE, WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
 
@@ -45,6 +46,20 @@ const CS_DROPSHADOW: usize = 0x0002_0000;
 
 fn hwnd_of(h: isize) -> HWND {
     HWND(h as *mut _)
+}
+
+/// Packs a signed `(x, y)` pair into a `WM_MOVE` `lParam` (low word = `x`, high word = `y`, both signed 16-bit).
+fn pack_move_lparam(x: i32, y: i32) -> LPARAM {
+    let lo = (x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16) as usize;
+    let hi = (y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16) as usize;
+    LPARAM(((hi << 16) | lo) as isize)
+}
+
+/// Packs a `(width, height)` pair into a `WM_SIZE` `lParam` (low word = `width`, high word = `height`, both unsigned 16-bit).
+fn pack_size_lparam(w: i32, h: i32) -> LPARAM {
+    let lo = (w.clamp(1, u16::MAX as i32) as u16) as usize;
+    let hi = (h.clamp(1, u16::MAX as i32) as u16) as usize;
+    LPARAM(((hi << 16) | lo) as isize)
 }
 
 /// One cover window the procedure knows.
@@ -78,6 +93,11 @@ static RAISED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 fn covers() -> std::sync::MutexGuard<'static, Vec<Cover>> {
     COVERS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Whether this process has cover windows up (our desktop over Explorer's, or as the shell's own).
+pub fn has_covers() -> bool {
+    !covers().is_empty()
 }
 
 /// Whether `hwnd` is a cover window of this process (the dock's full-screen test asks: ours are never a full-screen application).
@@ -146,14 +166,29 @@ fn is_topmost(h: HWND) -> bool {
     unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
 }
 
+/// The desktop window our cover windows sit directly above: our opt-in shell-mode wallpaper host
+/// (`wallhost::anchor_hwnd()`, which runs only when no desktop shell owns `Progman`), or Explorer's
+/// desktop (`GetShellWindow()`, or the `WorkerW` carrying its `SHELLDLL_DefView` when Explorer split
+/// it for a live wallpaper on Windows 10 / 11 <= 23H2). Read-only.
+fn desktop_anchor() -> Option<isize> {
+    if let Some(host) = super::wallhost::anchor_hwnd() {
+        return Some(host);
+    }
+    let shell = unsafe { GetShellWindow() };
+    if !shell.0.is_null() {
+        return Some(super::wallhost::explorer_desktop_anchor(shell.0 as isize));
+    }
+    None
+}
+
 /// The shell's desktop window and the window directly above it. Read-only.
 pub fn desktop_view() -> Desktop {
-    let shell = unsafe { GetShellWindow() };
-    if shell.0.is_null() {
+    let Some(shell) = desktop_anchor() else {
         return Desktop { window: None, above: None };
-    }
-    let above = unsafe { GetWindow(shell, GW_HWNDPREV) }.ok().filter(|h| !h.0.is_null()).map(|h| Neighbour { hwnd: h.0 as isize, topmost: is_topmost(h) });
-    Desktop { window: Some(shell.0 as isize), above }
+    };
+    let h = hwnd_of(shell);
+    let above = unsafe { GetWindow(h, GW_HWNDPREV) }.ok().filter(|h| !h.0.is_null()).map(|h| Neighbour { hwnd: h.0 as isize, topmost: is_topmost(h) });
+    Desktop { window: Some(shell), above }
 }
 
 unsafe extern "system" fn cover_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -229,6 +264,24 @@ unsafe extern "system" fn cover_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // (the press is still delivered to the window when the answer is "do not activate")
             return LRESULT(activation::on_mouse_activate((p.x, p.y), &hot, known).reply());
         }
+        WM_DPICHANGED => {
+            // The toolkit updates its scale factor on `WM_DPICHANGED` and calls `SetWindowPos` expecting Windows to reply with
+            // `WM_MOVE` and `WM_SIZE` so it can recompute its logical origin and size. Because `WM_WINDOWPOSCHANGING` above pins
+            // this cover window to its monitor's physical rectangle (`want`), the outer rectangle does not change and Windows skips
+            // both messages, leaving the toolkit's logical origin scaled by the previous monitor's DPI (issue 3209: context menus
+            // opened on a secondary mixed-DPI monitor shifted off the cursor). Replay `WM_MOVE` and `WM_SIZE` with the pinned
+            // rectangle right after the toolkit has stored the new scale factor.
+            let prev_proc = unsafe { std::mem::transmute::<isize, WNDPROC>(prev) };
+            let r = unsafe { CallWindowProcW(prev_proc, hwnd, msg, wp, lp) };
+            let want = covers().iter().find(|c| c.hwnd == key).and_then(|c| c.want);
+            if let Some(want) = want {
+                unsafe {
+                    let _ = CallWindowProcW(prev_proc, hwnd, WM_MOVE, WPARAM(0), pack_move_lparam(want.left, want.top));
+                    let _ = CallWindowProcW(prev_proc, hwnd, WM_SIZE, WPARAM(SIZE_RESTORED as usize), pack_size_lparam(want.width(), want.height()));
+                }
+            }
+            return r;
+        }
         // Alt+F4 on the desktop closes nothing (the toolkit would close the window and with it the desktop)
         WM_CLOSE => return LRESULT(0),
         WM_SYSCOMMAND if (wp.0 & 0xFFF0) == SC_CLOSE as usize => return LRESULT(0),
@@ -279,8 +332,7 @@ pub fn prepare(hwnd: isize) -> anyhow::Result<()> {
         set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0 as u32);
         set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
         set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
-        // Aero Peek hides the other windows to show the desktop: this IS the desktop and must stay
-        set(DWMWA_EXCLUDED_FROM_PEEK, 1);
+        crate::desktop_peek::track(h);
         // (any process can see this: the dock's full-screen test is not fooled by a desktop window of another host)
         if let Err(e) = SetPropW(h, MARK, Some(windows::Win32::Foundation::HANDLE(std::ptr::dangling_mut()))) {
             log::debug!("cover: the window mark was not set on {hwnd:#x}: {e}");
@@ -390,10 +442,13 @@ pub fn reinsert_if_needed() -> bool {
             reinsert_all();
             return true;
         }
+        if zorder::is_under_desktop(&visible_order(), &mine, desktop_anchor()) {
+            reinsert_all();
+            return true;
+        }
         return false;
     }
-    let desktop = unsafe { GetShellWindow() };
-    let d = (!desktop.0.is_null()).then_some(desktop.0 as isize);
+    let d = desktop_anchor();
     // (a corner patch stands directly above its own cover window, so between two covers: it is not "something that came between")
     let order: Vec<isize> = visible_order().into_iter().filter(|h| !super::cornerpatch::is_patch(*h)).collect();
     if zorder::is_in_place(&order, &mine, d) {
@@ -405,10 +460,23 @@ pub fn reinsert_if_needed() -> bool {
 
 /// Asks every cover window to go to the top; the procedure puts it where it belongs (or, while Show Desktop is on, at the top).
 pub fn reinsert_all() {
-    for h in all() {
+    let raised = RAISED.load(Ordering::Relaxed);
+    if !raised {
+        // Lower our shell-mode wallpaper host first so covers re-anchor directly above it at HWND_BOTTOM.
+        super::wallhost::sync_zorder(false, None);
+    }
+    let mine = all();
+    for &h in &mine {
         unsafe {
             let _ = SetWindowPos(hwnd_of(h), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
+    }
+    if raised && !mine.is_empty() {
+        // During Show Desktop keep the shell-mode wallpaper host directly behind the lowest cover window
+        // so live wallpapers stay visible under the icons above any non-minimizable app window.
+        let order = visible_order();
+        let lowest = order.iter().rev().copied().find(|h| mine.contains(h)).or_else(|| mine.first().copied());
+        super::wallhost::sync_zorder(true, lowest);
     }
 }
 
@@ -434,40 +502,56 @@ pub fn make_not_topmost(hwnd: isize) {
     }
 }
 
-/// Listens for what moves the shell's desktop above our windows (the foreground changes, windows are minimized and restored) and
-/// calls `on_event` from a thread of its own, coalesced. The callback must only hand the news to the thread that owns the windows.
+/// Listens for what moves the shell's desktop above our windows (the foreground changes, windows are minimized and restored), and for
+/// what goes under them (a desktop widget sent to the bottom, [`urgency`]), and calls `on_event` from a thread of its own, coalesced. The callback must only hand the news to the thread that owns the windows.
 pub struct ZWatch {
     thread: u32,
 }
 
 thread_local! {
-    static EVENTS: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+    static EVENTS: std::cell::RefCell<Option<std::sync::mpsc::Sender<Duration>>> = const { std::cell::RefCell::new(None) };
 }
 
-unsafe extern "system" fn on_event(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _event: u32, hwnd: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
+/// How soon after an event of the watch the order is looked at; `None`: the event says nothing about it.
+///
+/// WHY THE ORDER OF THE TOP-LEVEL WINDOWS IS WATCHED AS WELL: Windows puts a window that asks for the bottom directly above the shell's
+/// desktop, which is under our covers. A widget that sends itself there when it is clicked, or when the desktop is, was gone until
+/// another program came to the front (issue 7453; measured: `EVENT_OBJECT_REORDER` for the desktop window follows within a millisecond,
+/// and nothing else does). These come with every change of the order, so they wait longer than the others: a program that keeps
+/// changing it costs a few looks a second. Not while Show Desktop is on: a program that stayed in front would end it.
+fn urgency(event: u32, of_desktop_window: bool, id_object: i32, id_child: i32, raised: bool) -> Option<Duration> {
+    use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_REORDER, OBJID_CLIENT};
+    if event == EVENT_OBJECT_REORDER {
+        return (of_desktop_window && id_object == OBJID_CLIENT.0 && id_child == 0 && !raised).then_some(Duration::from_millis(200));
+    }
     // only whole windows, not their parts
-    if id_object != 0 || id_child != 0 || hwnd.is_invalid() {
+    (id_object == 0 && id_child == 0).then_some(Duration::from_millis(40))
+}
+
+unsafe extern "system" fn on_event(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
+    if hwnd.is_invalid() {
         return;
     }
+    let of_desktop_window = hwnd == unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+    let Some(wait) = urgency(event, of_desktop_window, id_object, id_child, RAISED.load(Ordering::Relaxed)) else { return };
     EVENTS.with(|e| {
         if let Some(tx) = e.borrow().as_ref() {
-            let _ = tx.send(());
+            let _ = tx.send(wait);
         }
     });
 }
 
 impl ZWatch {
     pub fn start(on_event_cb: impl Fn() + Send + 'static) -> anyhow::Result<ZWatch> {
-        use std::time::Duration;
         use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
         use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+            DispatchMessageW, EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
         };
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel::<Duration>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u32>();
         std::thread::Builder::new().name("rf-cover-zwatch".into()).spawn(move || {
             EVENTS.with(|e| *e.borrow_mut() = Some(tx));
-            let ranges = [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND)];
+            let ranges = [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND), (EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER)];
             // (our own process's events are of no interest: our windows never move the shell's desktop)
             let hooks: Vec<_> = ranges
                 .iter()
@@ -489,12 +573,12 @@ impl ZWatch {
         let thread = ready_rx.recv_timeout(Duration::from_secs(5))?;
         std::thread::Builder::new().name("rf-cover-zwatch-coalesce".into()).spawn(move || {
             // a foreground change comes with a burst (the old window deactivates, the new one activates, windows restore one by one)
-            while rx.recv().is_ok() {
-                let until = std::time::Instant::now() + Duration::from_millis(40);
+            while let Ok(wait) = rx.recv() {
+                let mut until = std::time::Instant::now() + wait;
                 loop {
                     let left = until.saturating_duration_since(std::time::Instant::now());
                     match rx.recv_timeout(left) {
-                        Ok(()) => {}
+                        Ok(wait) => until = until.min(std::time::Instant::now() + wait),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                         Err(_) => return,
                     }
@@ -518,6 +602,18 @@ impl Drop for ZWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A widget that goes to the bottom is under the covers, and only the desktop window's own event tells of it (issue 7453).
+    #[test]
+    fn a_change_of_the_window_order_is_looked_at_but_not_the_parts_of_a_window() {
+        use windows::Win32::UI::WindowsAndMessaging::{EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, OBJID_CLIENT};
+        let client = OBJID_CLIENT.0;
+        let soon = urgency(EVENT_SYSTEM_FOREGROUND, false, 0, 0, true).expect("another window in front, also during Show Desktop");
+        assert!(urgency(EVENT_OBJECT_REORDER, true, client, 0, false).expect("the top-level windows changed places") > soon);
+        assert_eq!(urgency(EVENT_OBJECT_REORDER, false, client, 0, false), None, "a window's own parts changed places");
+        assert_eq!(urgency(EVENT_OBJECT_REORDER, true, client, 0, true), None, "Show Desktop is on");
+        assert_eq!(urgency(EVENT_SYSTEM_FOREGROUND, false, client, 0, false), None);
+    }
 
     #[test]
     fn the_extended_style_is_a_tool_window_that_may_be_activated_and_has_no_taskbar_button() {
@@ -597,5 +693,21 @@ mod tests {
         let order = visible_order();
         assert!(!order.is_empty());
         let _ = desktop_view();
+    }
+
+    #[test]
+    fn move_and_size_lparams_round_trip_signed_and_unsigned_coordinates() {
+        for (x, y) in [(0, 0), (2560, 0), (-1920, -720), (3840, -1080)] {
+            let lp = pack_move_lparam(x, y);
+            let got_x = (lp.0 & 0xFFFF) as i16 as i32;
+            let got_y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+            assert_eq!((got_x, got_y), (x, y));
+        }
+        for (w, h) in [(1920, 1079), (3840, 2159), (0, -5)] {
+            let lp = pack_size_lparam(w, h);
+            let got_w = (lp.0 & 0xFFFF) as u16 as i32;
+            let got_h = ((lp.0 >> 16) & 0xFFFF) as u16 as i32;
+            assert_eq!((got_w, got_h), (w.max(1), h.max(1)));
+        }
     }
 }

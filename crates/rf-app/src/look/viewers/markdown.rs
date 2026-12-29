@@ -1,49 +1,144 @@
 //! Markdown, rendered (headings, lists, code, links, tables) instead of the raw text the text
 //! viewer would show. Very large files: the first 2 MB.
 
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::text::Markdown;
+use super::document::DocView;
 
 use crate::look::viewer::{Prepared, Probe, Viewer};
+use crate::t;
 
-const EXTENSIONS: &[&str] = &["md", "markdown", "mdx"];
+const EXTENSIONS: &[&str] = &["md", "markdown", "mdx", "mdown", "mkd", "mkdn", "rmd", "qmd", "ipynb"];
 const READ_MAX: usize = 2 << 20;
 
 #[derive(Default)]
 pub struct MarkdownViewer {
-    text: Option<SharedString>,
-    error: Option<String>,
+    view: Option<Entity<DocView>>,
+}
+
+pub(crate) fn parse(source: &str) -> Markdown {
+    Markdown::parse(&html_blocks_as_text(&github_alerts(source)), open_link)
+}
+
+/// Opens a link clicked in a previewed document (Markdown, a notebook, a web page, a Word file, an email). A web or mail link
+/// opens at once; anything else (a program's path, a `file:` URL, a share on another computer, another program's own scheme)
+/// is asked about first, with the whole target shown: the text of a link need not match where it goes, and opening it through
+/// the shell would start a program, or send the user's sign-in to the share's host (reported privately).
+pub(super) fn open_link(url: &str, window: &mut Window, cx: &mut App) {
+    if is_web_link(url) {
+        cx.open_url(url);
+        return;
+    }
+    let target = url.to_string();
+    crate::prompt::show(
+        crate::t!("Bu bağlantı açılsın mı?"),
+        Some(format!("{}\n\n{url}", crate::t!("Bu bağlantı bir web sayfası değil. Açılınca bir program başlayabilir ya da başka bir bilgisayardaki bir klasöre bağlanılabilir:"))),
+        None,
+        vec![
+            crate::prompt::Button::new(crate::t!("Aç"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                cx.open_url(&target);
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    );
+}
+
+/// Whether a link only shows a web page or starts a mail: `http:`, `https:` or `mailto:`.
+fn is_web_link(url: &str) -> bool {
+    let url = url.trim_start();
+    url.split_once(':').is_some_and(|(scheme, _)| ["http", "https", "mailto"].iter().any(|s| scheme.eq_ignore_ascii_case(s)))
 }
 
 fn read(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut buf = Vec::new();
     std::fs::File::open(path)?.take(READ_MAX as u64).read_to_end(&mut buf)?;
-    // UTF-8 (with or without BOM); anything else shows as best it can
-    let s = String::from_utf8_lossy(&buf).into_owned();
-    Ok(s.trim_start_matches('\u{feff}').to_string())
+    // UTF-8, UTF-16 or an old code page, as in the text viewer. The end of a long file can cut a letter in two, and that is no sign
+    // of an old code page.
+    if buf.len() == READ_MAX && let Err(e) = std::str::from_utf8(&buf) && e.error_len().is_none() {
+        buf.truncate(e.valid_up_to());
+    }
+    Ok(rf_core::textload::detect_and_decode(&buf).0)
+}
+
+/// The sign and the length of the code fence `t` opens. A longer one can hold shorter ones, as a page about Markdown does.
+fn starts_fence(t: &str) -> Option<(char, usize)> {
+    let sign = t.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let n = t.chars().take_while(|c| *c == sign).count();
+    // (```code``` in one line is no fence)
+    (n >= 3 && !(sign == '`' && t[n..].contains('`'))).then_some((sign, n))
+}
+
+/// Whether `t` closes the fence: the same sign, at least as many of them, and nothing after.
+fn ends_fence(t: &str, (sign, n): (char, usize)) -> bool {
+    let rest = t.trim_start_matches(sign);
+    t.len() - rest.len() >= n && rest.trim().is_empty()
+}
+
+/// GitHub's alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]` on a quote's first line) as a quote under its
+/// title in bold, the way GitHub shows them; the Markdown parser knows nothing of the marker and showed it as text in a plain quote
+/// (Discord, 2026-12-09). The titles stay in English, as on GitHub. Fenced code blocks are left alone.
+pub(crate) fn github_alerts(md: &str) -> String {
+    const KINDS: [(&str, &str); 5] = [("NOTE", "Note"), ("TIP", "Tip"), ("IMPORTANT", "Important"), ("WARNING", "Warning"), ("CAUTION", "Caution")];
+    let mut out = String::with_capacity(md.len() + 64);
+    let mut fence: Option<(char, usize)> = None;
+    for line in md.lines() {
+        let t = line.trim_start();
+        if let Some(f) = fence {
+            if ends_fence(t, f) {
+                fence = None;
+            }
+        } else if let Some(f) = starts_fence(t) {
+            fence = Some(f);
+        } else if let Some(rest) = t.strip_prefix('>')
+            && let Some(inner) = rest.trim_start().strip_prefix("[!")
+            && let Some((kind, after)) = inner.split_once(']')
+            && let Some((_, title)) = KINDS.iter().find(|(k, _)| k.eq_ignore_ascii_case(kind))
+        {
+            let indent = &line[..line.len() - t.len()];
+            let after = after.trim();
+            out.push_str(indent);
+            out.push_str("> **");
+            out.push_str(title);
+            out.push_str("**");
+            if !after.is_empty() {
+                out.push(' ');
+                out.push_str(after);
+            }
+            // (a line of its own, so the text under the title starts a new line in the quote)
+            out.push_str("
+");
+            out.push_str(indent);
+            out.push_str(">
+");
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// The HTML blocks of a Markdown text (a README's `<p align="center">` with its links and badges) as plain Markdown (issue 955).
 ///
-/// gpui-base 0.9.0 draws an HTML block through its own HTML parser, and every paragraph that parser makes gets the same element id
-/// (`"p"`, it has no place in the source to tell them apart). Two of them share one layout state, the second reads the first one's
-/// cached lines, and `inline_flow.rs:498` indexes past the end: a panic, so the app closes (`panic = "abort"`). Every README with
-/// a centred header did it. gpui-base 0.9.1 fixes it but needs gpui-pre 0.3.12, and our GPUI fork is 0.3.11; until then no HTML
-/// block reaches the parser. Links stay links (`[text](url)`), `<b>` / `<i>` stay bold / italic, `<h1>`..`<h6>` stay headings,
-/// a picture leaves its alt text, every other tag and every comment goes. HTML inside an ordinary paragraph is left alone (that
-/// paragraph has its place in the source, so its id is its own), and so is anything inside a fenced code block.
+/// The preview renders Markdown, so convert centred README headers and badges before parsing.
+/// Links stay links (`[text](url)`), `<b>` / `<i>` stay bold / italic, `<h1>`..`<h6>` stay headings,
+/// a picture leaves its alt text, every other tag and every comment goes. Leave inline HTML and fenced code blocks alone.
 pub(crate) fn html_blocks_as_text(md: &str) -> String {
     let mut out = String::with_capacity(md.len());
-    let (mut fence, mut in_block, mut in_comment, mut prev_blank) = (None::<&str>, false, false, true);
+    let (mut fence, mut in_block, mut in_comment, mut prev_blank) = (None::<(char, usize)>, false, false, true);
     for line in md.lines() {
         let t = line.trim_start();
         let lead = line.len() - t.len();
         if let Some(f) = fence {
-            if t.starts_with(f) {
+            if ends_fence(t, f) {
                 fence = None;
             }
-        } else if !in_block && !in_comment && lead < 4 && (t.starts_with("```") || t.starts_with("~~~")) {
-            fence = Some(&t[..3]);
+        } else if !in_block && !in_comment && lead < 4 && let Some(f) = starts_fence(t) {
+            fence = Some(f);
         } else if t.is_empty() && !in_comment {
             in_block = false;
         } else if in_block || in_comment || (lead < 4 && starts_html_block(t, prev_blank)) {
@@ -93,6 +188,11 @@ pub(crate) fn html_page_as_text(html: &str) -> String {
         }
         spaced.push('<');
         rest = &rest[i + 1..];
+        // (a tag can go over several lines, one for each attribute; the lines are read one by one below)
+        if !name.is_empty() && let Some(end) = rest.find('>') {
+            spaced.extend(rest[..end].chars().map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c }));
+            rest = &rest[end..];
+        }
     }
     spaced.push_str(rest);
     let mut out = String::with_capacity(spaced.len());
@@ -228,6 +328,66 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+/// `text` without the codes that colour it in a terminal (`ESC [ 1 ; 31 m`).
+fn without_colours(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("\u{1b}[") {
+        out.push_str(&rest[..i]);
+        // (the numbers, then one letter that ends the code)
+        rest = rest[i + 2..].trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ';' | '?'));
+        rest = rest.strip_prefix(|c: char| c.is_ascii_alphabetic()).unwrap_or(rest);
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A Jupyter notebook as Markdown: Markdown cells as they are, code cells fenced in the
+/// notebook's language, their text outputs fenced after them. Pictures are left out.
+fn notebook(bytes: &[u8]) -> Result<String, String> {
+    let nb: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| t!("Jupyter defteri okunamadı").to_string())?;
+    // `source` / `text` are a string or a list of lines
+    let text = |v: &serde_json::Value| match v {
+        serde_json::Value::Array(a) => a.iter().filter_map(|l| l.as_str()).collect::<String>(),
+        v => v.as_str().unwrap_or_default().to_string(),
+    };
+    let fence = |out: &mut String, lang: &str, body: &str| {
+        // a fence longer than any backtick run inside
+        let ticks = "`".repeat(body.split(|c| c != '`').map(str::len).max().unwrap_or(0).max(2) + 1);
+        out.push_str(&format!("{ticks}{lang}\n{}\n{ticks}\n\n", body.trim_end_matches('\n')));
+    };
+    let meta = &nb["metadata"];
+    let lang = meta["kernelspec"]["language"].as_str().or(meta["language_info"]["name"].as_str()).unwrap_or("");
+    let Some(cells) = nb["cells"].as_array() else { return Err(t!("Jupyter defteri okunamadı").to_string()) };
+    let mut out = String::new();
+    for cell in cells {
+        let src = text(&cell["source"]);
+        match cell["cell_type"].as_str() {
+            Some("markdown") => out.push_str(&format!("{}\n\n", src.trim_end())),
+            Some("code") => {
+                fence(&mut out, lang, &src);
+                for o in cell["outputs"].as_array().into_iter().flatten() {
+                    let t = match o["output_type"].as_str() {
+                        Some("stream") => text(&o["text"]),
+                        // a cell that failed: Python's own report, or the name of the error and what it says
+                        Some("error") => {
+                            let lines: Vec<&str> = o["traceback"].as_array().into_iter().flatten().filter_map(|l| l.as_str()).collect();
+                            if lines.is_empty() { format!("{}: {}", text(&o["ename"]), text(&o["evalue"])) } else { lines.join("\n") }
+                        }
+                        _ => text(&o["data"]["text/plain"]),
+                    };
+                    let t = without_colours(&t);
+                    if !t.trim().is_empty() {
+                        fence(&mut out, "", &t);
+                    }
+                }
+            }
+            _ => fence(&mut out, "", &src),
+        }
+    }
+    Ok(out)
+}
+
 impl Viewer for MarkdownViewer {
     fn name(&self) -> &'static str {
         "markdown"
@@ -239,38 +399,100 @@ impl Viewer for MarkdownViewer {
     fn can_handle(&self, f: &Probe) -> bool {
         f.is_file() && EXTENSIONS.contains(&f.ext.as_str())
     }
-    fn prepare(&mut self, f: &Probe, _cx: &mut App) -> Prepared {
-        match read(&f.path) {
-            Ok(t) => self.text = Some(html_blocks_as_text(&t).into()),
-            Err(e) => self.error = Some(e.to_string()),
-        }
+    fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
+        let path = f.path.clone();
+        let is_notebook = f.ext == "ipynb";
+        self.view = Some(DocView::load(cx, move || {
+            let source = if is_notebook {
+                notebook(&std::fs::read(&path).map_err(|e| e.to_string())?)?
+            } else {
+                read(&path).map_err(|e| e.to_string())?
+            };
+            Ok(parse(&source))
+        }));
         Prepared::new((900.0, 760.0), super::file_name(&f.path))
     }
-    fn render(&mut self, window: &mut Window, _cx: &mut App) -> AnyElement {
-        let p = crate::theme::Palette::for_window(window);
-        match (&self.text, &self.error) {
-            (Some(t), _) => div()
-                .id("dl-md-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .bg(p.content_bg)
-                .text_color(p.text)
-                .px_8()
-                .py_6()
-                .child(gpui_kit::component::text::TextView::markdown("dl-md", t.clone()))
-                .into_any_element(),
-            (None, e) => div().size_full().p_4().text_color(p.danger).child(e.clone().unwrap_or_default()).into_any_element(),
+    fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
+        match &self.view {
+            Some(v) => v.clone().into_any_element(),
+            None => div().into_any_element(),
         }
     }
     fn cleanup(&mut self) {
-        self.text = None;
-        self.error = None;
+        self.view = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::html_blocks_as_text as tame;
+
+    #[test]
+    fn only_web_and_mail_links_open_without_asking() {
+        for url in ["https://rustyfiles.com", "HTTP://x.y/a", "mailto:a@b.c", " https://x"] {
+            assert!(super::is_web_link(url), "{url}");
+        }
+        for url in ["C:\\Windows\\System32\\notepad.exe", "file:///C:/x.exe", "\\\\host\\share\\a", "ms-settings:", "steam://run/1", "javascript:x", "relative/readme.md", ""] {
+            assert!(!super::is_web_link(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn github_alerts_become_a_titled_quote() {
+        let md = "> [!NOTE]
+> Useful.
+
+> [!warning] Mind this
+> More.
+
+```
+> [!TIP]
+```
+> plain quote
+";
+        assert_eq!(
+            super::github_alerts(md),
+            "> **Note**
+>
+> Useful.
+
+> **Warning** Mind this
+>
+> More.
+
+```
+> [!TIP]
+```
+> plain quote
+"
+        );
+        assert_eq!(super::github_alerts("> [!UNKNOWN]
+"), "> [!UNKNOWN]
+", "only GitHub's five kinds");
+    }
+
+    #[test]
+    fn a_notebook_shows_the_errors_of_its_cells_without_colour_codes() {
+        let nb = r#"{"metadata":{},"cells":[{"cell_type":"code","source":"1/0","outputs":[
+            {"output_type":"stream","text":["\u001b[32mok\u001b[0m\n"]},
+            {"output_type":"error","ename":"ZeroDivisionError","evalue":"division by zero","traceback":["\u001b[1;31m----\u001b[0m","\u001b[1;31mZeroDivisionError\u001b[0m: division by zero"]},
+            {"output_type":"error","ename":"E","evalue":"why","traceback":[]}]}]}"#;
+        assert_eq!(super::notebook(nb.as_bytes()).unwrap(), "```\n1/0\n```\n\n```\nok\n```\n\n```\n----\nZeroDivisionError: division by zero\n```\n\n```\nE: why\n```\n\n");
+        assert_eq!(super::without_colours("a\u{1b}[0;1mb\u{1b}[Kc\u{1b}"), "abc\u{1b}");
+    }
+
+    #[test]
+    fn a_notebook_becomes_markdown() {
+        let nb = r##"{"metadata":{"kernelspec":{"language":"python"}},"nbformat":4,"cells":[
+            {"cell_type":"markdown","source":["# Analiz\n","giriş"]},
+            {"cell_type":"code","source":"print(1)","outputs":[{"output_type":"stream","text":["1\n"]},{"output_type":"display_data","data":{"image/png":"AAAA"}}]},
+            {"cell_type":"code","source":"x = '```'","outputs":[{"output_type":"execute_result","data":{"text/plain":"'```'"}}]}]}"##;
+        assert_eq!(
+            super::notebook(nb.as_bytes()).unwrap(),
+            "# Analiz\ngiriş\n\n```python\nprint(1)\n```\n\n```\n1\n```\n\n````python\nx = '```'\n````\n\n````\n'```'\n````\n\n"
+        );
+        assert!(super::notebook(b"{}").is_err() && super::notebook(b"not json").is_err());
+    }
 
     /// Issue 802: a saved web page reaches DirectLook as Markdown with no tag left; headings, links and paragraphs stay.
     #[test]
@@ -283,6 +505,9 @@ mod tests {
         assert!(got.contains("Second") && got.contains("one") && got.contains("two") && got.contains("Chart"), "{got}");
         assert!(!got.contains('<') && !got.contains("SingleFile"), "no tag and no comment is left: {got}");
         assert!(!got.lines().any(|l| l.starts_with("    ")), "no line reads as a code block: {got}");
+        // tags over several lines
+        let long = "<div\n  class=\"a\"\r\n  id=\"b\"\n>One <a\n   class=\"c\"\n   href=\"https://e.com/b\">link</a> and 1 < 2</div>\n<img\n  src=\"x.png\"\n  alt=\"Cat\">";
+        assert_eq!(super::html_page_as_text(long), "One [link](https://e.com/b) and 1 < 2\n\nCat\n");
     }
 
     /// Issue 955: a README's centred header (several HTML blocks) closed the app; it reaches the view as Markdown.
@@ -298,6 +523,16 @@ mod tests {
     fn code_blocks_comments_and_plain_text_are_kept() {
         let md = "```html\n<p>kept</p>\n```\n\n<!-- a\nnote -->\nAfter\n\n    <div>indented: code</div>\n\na < b and c > d";
         assert_eq!(tame(md), "```html\n<p>kept</p>\n```\n\nAfter\n\n    <div>indented: code</div>\n\na < b and c > d");
+    }
+
+    #[test]
+    fn a_long_fence_holds_shorter_ones() {
+        let md = "````md\n```html\n<p>kept</p>\n```\n<p>kept too</p>\n> [!NOTE]\n````\n\n<p>text</p>\n\n~~~\n```\n<p>kept</p>\n~~~~\n";
+        assert_eq!(tame(md), "````md\n```html\n<p>kept</p>\n```\n<p>kept too</p>\n> [!NOTE]\n````\n\ntext\n\n~~~\n```\n<p>kept</p>\n~~~~\n");
+        assert_eq!(super::github_alerts(md), md);
+        // a line that only begins like the end does not end it, and code in one line begins none
+        assert_eq!(tame("```\n```js\n<p>kept</p>\n```\n"), "```\n```js\n<p>kept</p>\n```\n");
+        assert_eq!(tame("```a```\n\n<p>text</p>\n"), "```a```\n\ntext\n");
     }
 
     #[test]
@@ -324,6 +559,15 @@ mod tests {
         let f = dir.join("a.md");
         std::fs::write(&f, "\u{feff}# Başlık\n\n- bir").unwrap();
         assert_eq!(super::read(&f).unwrap(), "# Başlık\n\n- bir");
+        // `echo "# Başlık" > README.md` in Windows PowerShell writes UTF-16, and an old editor its own code page
+        let wide: Vec<u8> = "\u{feff}# Başlık".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&f, wide).unwrap();
+        assert_eq!(super::read(&f).unwrap(), "# Başlık");
+        std::fs::write(&f, b"# Ba\xfel\xfdk\n\nya\xf0mur ya\xf0\xfdyor").unwrap();
+        assert_eq!(super::read(&f).unwrap(), "# Başlık\n\nyağmur yağıyor");
+        // a long file that is cut inside a letter stays UTF-8
+        std::fs::write(&f, "a".repeat(super::READ_MAX - 1) + "ş").unwrap();
+        assert_eq!(super::read(&f).unwrap().len(), super::READ_MAX - 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

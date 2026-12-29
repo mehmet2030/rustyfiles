@@ -20,8 +20,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_SHOW, GA_ROOT, GetAncestor, GetMessageW, KillTimer, MSG, OBJID_WINDOW, PostMessageW, SW_HIDE, SW_SHOW, SetTimer, ShowWindow,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_TIMER,
+    DispatchMessageW, EVENT_OBJECT_SHOW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetMessageW, GetWindowLongPtrW, KillTimer, LWA_ALPHA, MSG, OBJID_WINDOW,
+    PostMessageW, SW_HIDE, SW_SHOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_TIMER, WS_EX_LAYERED,
 };
 
 /// Where an Explorer window was: its folder, and the item selected in it.
@@ -41,15 +42,41 @@ static HANDLER: Mutex<Option<Box<dyn Fn(Caught) + Send>>> = Mutex::new(None);
 const SETTLE: Duration = Duration::from_millis(600);
 /// How long a window that is not ready yet is tried again.
 const GIVE_UP: Duration = Duration::from_secs(4);
+/// How many consecutive `look_at_waiting` checks (every 200 ms after [`SETTLE`]) a window must stay on Home before it is taken over,
+/// so an Explorer window that briefly passes through Home on its way to a target folder is not closed before reaching that folder.
+const HOME_CONFIRM_LOOKS: u8 = 4;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 /// Leaves the Explorer windows that appear in the next `d` alone: rustyfiles is opening Explorer itself (a place it hands back,
-/// "Open in File Explorer").
+/// "Open in File Explorer"). The moment is also written where the resident process can read it. The process that hands a shell
+/// place to Explorer ends at once and the window hook lives in the resident process. A signal held only in memory here never
+/// reaches that hook and Control Panel is veiled and given back behind the window in front (issue 4557).
 pub fn quiet_for(d: Duration) {
-    QUIET_UNTIL.store(now_ms() + d.as_millis() as u64, Ordering::Relaxed);
+    let until = now_ms() + d.as_millis() as u64;
+    QUIET_UNTIL.store(until, Ordering::Relaxed);
+    let _ = std::fs::write(quiet_log(), until.to_string());
+}
+
+/// Where the quiet moment is shared between the short lived process and the resident process.
+fn quiet_log() -> PathBuf {
+    std::env::temp_dir().join("rustyfiles-explorer-quiet.txt")
+}
+
+/// The quiet moment a shared note holds. Anything unreadable is no quiet at all.
+fn quiet_until_in(text: &str) -> u64 {
+    text.trim().parse().unwrap_or(0)
+}
+
+/// True while rustyfiles itself is opening Explorer. The shared note counts beside the memory of this process.
+fn quiet_now() -> bool {
+    let now = now_ms();
+    if now < QUIET_UNTIL.load(Ordering::Relaxed) {
+        return true;
+    }
+    std::fs::read_to_string(quiet_log()).is_ok_and(|text| now < quiet_until_in(&text))
 }
 
 /// Switches the taking over on or off. The first switch on starts the watching thread; `found` is called (on that thread) for
@@ -69,9 +96,12 @@ pub fn set(on: bool, found: impl Fn(Caught) + Send + 'static) {
 }
 
 thread_local! {
-    /// Windows seen (shown at least once), and those waiting to be read: (window, first seen).
+    /// Windows seen (shown at least once), and those waiting to be read: (window, first seen, consecutive Home looks).
     static SEEN: std::cell::RefCell<HashSet<isize>> = std::cell::RefCell::new(HashSet::new());
-    static WAITING: std::cell::RefCell<Vec<(isize, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WAITING: std::cell::RefCell<Vec<(isize, Instant, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// How each waiting window was put out of sight: its extended style before it was made see-through, or `None` when it had to
+    /// be hidden.
+    static VEILED: std::cell::RefCell<Vec<(isize, Option<isize>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
@@ -86,21 +116,54 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_objec
     if !SEEN.with(|s| s.borrow_mut().insert(key)) {
         return;
     }
-    if now_ms() < QUIET_UNTIL.load(Ordering::Relaxed) {
+    if quiet_now() {
         return;
     }
-    // Hidden at once, while it is read (issue 781: it was seen for about 750 ms before it closed; hidden here, about 18 ms). The
-    // shell's list of windows still reads a hidden window. One that turns out not to be ours is shown again (`look_at_waiting`).
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
-    WAITING.with(|w| w.borrow_mut().push((key, Instant::now())));
+    // Out of sight at once, while it is read (issue 781: it was seen for about 750 ms before it closed). Made fully see-through,
+    // not hidden: a hidden window gives the foreground away, and one that turns out not to be ours (Control Panel) came back
+    // behind the window in front, after a flash (issues 4556 and 2864). Hidden only when it cannot be made see-through.
+    let veil = veil(hwnd);
+    VEILED.with(|v| v.borrow_mut().push((key, veil)));
+    WAITING.with(|w| w.borrow_mut().push((key, Instant::now(), 0)));
 }
 
-/// Shows again a window that was hidden while it was read and is not taken over.
-fn give_back(key: isize) {
+/// Makes an Explorer window fully see-through (it stays shown, active and in its place); its extended style before, or `None`
+/// when that did not work and it was hidden instead.
+fn veil(hwnd: HWND) -> Option<isize> {
     unsafe {
-        let _ = ShowWindow(HWND(key as *mut _), SW_SHOW);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex & WS_EX_LAYERED.0 as isize == 0 {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        }
+        if SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 0, LWA_ALPHA).is_ok() {
+            return Some(ex);
+        }
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        None
+    }
+}
+
+/// Brings back a window that was put out of sight while it was read and is not taken over.
+fn give_back(key: isize) {
+    let hwnd = HWND(key as *mut _);
+    let how = VEILED.with(|v| {
+        let mut v = v.borrow_mut();
+        let at = v.iter().position(|(k, _)| *k == key);
+        at.map(|i| v.remove(i).1)
+    });
+    unsafe {
+        match how {
+            Some(Some(ex)) => {
+                let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
+                if ex & WS_EX_LAYERED.0 as isize == 0 {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+                }
+            }
+            _ => {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+        }
     }
 }
 
@@ -129,12 +192,18 @@ fn run() {
     let _ = unsafe { KillTimer(None, timer) };
 }
 
+/// Advances the consecutive-Home confirmation count. Returns `(new_count, confirmed)`.
+fn confirm_home(hits: u8) -> (u8, bool) {
+    let next = hits.saturating_add(1);
+    (next, next >= HOME_CONFIRM_LOOKS)
+}
+
 fn look_at_waiting() {
-    let due: Vec<(isize, Instant)> = WAITING.with(|w| w.borrow().iter().copied().filter(|(_, t)| t.elapsed() >= SETTLE).collect());
-    for (key, first) in due {
+    let due: Vec<(isize, Instant, u8)> = WAITING.with(|w| w.borrow().iter().copied().filter(|(_, t, _)| t.elapsed() >= SETTLE).collect());
+    for (key, first, home_hits) in due {
         if !ON.load(Ordering::Relaxed) {
             // switched off meanwhile: every window still waiting is shown again
-            for (k, _) in WAITING.with(|w| std::mem::take(&mut *w.borrow_mut())) {
+            for (k, _, _) in WAITING.with(|w| std::mem::take(&mut *w.borrow_mut())) {
                 give_back(k);
             }
             return;
@@ -143,6 +212,7 @@ fn look_at_waiting() {
         use crate::look::target::ExplorerPlace;
         let done = match crate::look::target::explorer_place_now(key) {
             ExplorerPlace::Folder(c) => {
+                VEILED.with(|v| v.borrow_mut().retain(|(k, _)| *k != key));
                 let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
                 log::info!("explorer catch: took over {:?}", c.folder);
                 if let Ok(h) = HANDLER.lock()
@@ -152,6 +222,28 @@ fn look_at_waiting() {
                 }
                 true
             }
+            // wait until the window stays on Home for several consecutive looks so windows passing through Home to a folder are not stolen
+            ExplorerPlace::Home => {
+                let (next, confirmed) = confirm_home(home_hits);
+                if confirmed {
+                    VEILED.with(|v| v.borrow_mut().retain(|(k, _)| *k != key));
+                    let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                    log::info!("explorer catch: took over Home");
+                    if let Ok(h) = HANDLER.lock()
+                        && let Some(f) = h.as_ref()
+                    {
+                        f(Caught { folder: PathBuf::from("::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"), selected: None });
+                    }
+                    true
+                } else {
+                    WAITING.with(|w| {
+                        if let Some(entry) = w.borrow_mut().iter_mut().find(|(k, _, _)| *k == key) {
+                            entry.2 = next;
+                        }
+                    });
+                    false
+                }
+            }
             // no file-system folder (This PC, Control Panel): left alone, and seen again at once
             ExplorerPlace::Elsewhere => {
                 give_back(key);
@@ -159,6 +251,13 @@ fn look_at_waiting() {
             }
             // not ready yet: tried again for a while, then left alone (and shown)
             ExplorerPlace::NotReady => {
+                if home_hits != 0 {
+                    WAITING.with(|w| {
+                        if let Some(entry) = w.borrow_mut().iter_mut().find(|(k, _, _)| *k == key) {
+                            entry.2 = 0;
+                        }
+                    });
+                }
                 let over = first.elapsed() >= GIVE_UP;
                 if over {
                     give_back(key);
@@ -167,7 +266,7 @@ fn look_at_waiting() {
             }
         };
         if done {
-            WAITING.with(|w| w.borrow_mut().retain(|(k, _)| *k != key));
+            WAITING.with(|w| w.borrow_mut().retain(|(k, _, _)| *k != key));
         }
     }
 }
@@ -188,6 +287,15 @@ pub fn args_for(c: &Caught) -> Vec<std::ffi::OsString> {
 mod tests {
     use super::*;
 
+    /// Issue 4557: the quiet moment crosses from the process that ends to the resident process through the shared note.
+    #[test]
+    fn the_shared_quiet_note_reads_back() {
+        assert_eq!(quiet_until_in("1797838378000"), 1797838378000);
+        assert_eq!(quiet_until_in(" 1797838378000\n"), 1797838378000);
+        assert_eq!(quiet_until_in(""), 0);
+        assert_eq!(quiet_until_in("soon"), 0);
+    }
+
     #[test]
     fn a_selected_item_of_the_folder_is_selected_and_anything_else_opens_the_folder() {
         let c = |f: &str, s: Option<&str>| Caught { folder: PathBuf::from(f), selected: s.map(PathBuf::from) };
@@ -195,5 +303,19 @@ mod tests {
         assert_eq!(args_for(&c(r"C:\Downloads", None)), vec![std::ffi::OsString::from(r"C:\Downloads")]);
         // (a selection outside the folder, as a search's would be: the folder)
         assert_eq!(args_for(&c(r"C:\Downloads", Some(r"D:\x\a.zip"))), vec![std::ffi::OsString::from(r"C:\Downloads")]);
+    }
+
+    #[test]
+    fn home_requires_consecutive_looks_before_takeover() {
+        let mut hits = 0;
+        for step in 1..HOME_CONFIRM_LOOKS {
+            let (next, confirmed) = confirm_home(hits);
+            assert_eq!(next, step);
+            assert!(!confirmed);
+            hits = next;
+        }
+        let (next, confirmed) = confirm_home(hits);
+        assert_eq!(next, HOME_CONFIRM_LOOKS);
+        assert!(confirmed);
     }
 }

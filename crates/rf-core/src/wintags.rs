@@ -36,6 +36,56 @@ pub fn folder_tags(ini: &str) -> Vec<String> {
     Vec::new()
 }
 
+/// The note Windows keeps for a folder in its `desktop.ini` (issue 2038). Explorer shows it in the
+/// Comment column. It lives in the shell class section under the InfoTip key.
+pub fn folder_note(ini: &str) -> Option<String> {
+    let mut inside = false;
+    for line in ini.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            inside = line.eq_ignore_ascii_case("[.ShellClassInfo]");
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if !key.trim().eq_ignore_ascii_case("InfoTip") {
+            continue;
+        }
+        let value = value.trim();
+        let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value).trim();
+        return (!value.is_empty()).then(|| value.to_string());
+    }
+    None
+}
+
+/// The rating Windows keeps for a folder in its `desktop.ini` (issue 6058): `Prop9=19,75` under
+/// `PKEY_Rating`'s property set GUID (19 is VT_UI4, 1..=99 maps to 1..=5 stars).
+const RATING_SECTION: &str = "[{64440492-4C8B-11D1-8B70-080036B11A03}]";
+
+pub fn folder_rating(ini: &str) -> Option<u32> {
+    let mut inside = false;
+    for line in ini.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            inside = line.eq_ignore_ascii_case(RATING_SECTION);
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if !key.trim().eq_ignore_ascii_case("Prop9") {
+            continue;
+        }
+        let text = value.split_once(',').map_or(value, |(_, t)| t).trim();
+        let rating = text.parse::<u32>().ok()?;
+        return (rating > 0).then_some(rating.min(99));
+    }
+    None
+}
+
 /// A `desktop.ini`'s bytes as text: Windows writes it in UTF-16 (with its byte order mark) when a name needs it, else in the ANSI
 /// code page (read here as UTF-8, which the tags' ASCII letters are).
 pub fn ini_text(bytes: &[u8]) -> String {
@@ -56,6 +106,23 @@ mod tests {
         assert_eq!(folder_tags(ini), ["Games", "Work"]);
         assert!(folder_tags("[.ShellClassInfo]\nProp5=31,NotHere\n").is_empty(), "only in the property set's section");
         assert!(folder_tags("").is_empty());
+    }
+
+    #[test]
+    fn a_folders_note_is_read_from_the_shell_class_section() {
+        let ini = "[.ShellClassInfo]\r\nIconResource=x.ico,0\r\nInfoTip=Games = fun\r\n[Other]\r\nInfoTip=No\r\n";
+        assert_eq!(folder_note(ini).as_deref(), Some("Games = fun"));
+        assert_eq!(folder_note("[.ShellClassInfo]\nInfoTip=  \n"), None);
+        assert_eq!(folder_note("[Other]\nInfoTip=No\n"), None);
+    }
+
+    #[test]
+    fn a_folders_rating_is_read_from_the_rating_property_set() {
+        let ini = "[.ShellClassInfo]\r\nProp9=19,99\r\n[{64440492-4C8B-11D1-8B70-080036B11A03}]\r\nProp9=19,75\r\n";
+        assert_eq!(folder_rating(ini), Some(75));
+        assert_eq!(folder_rating("[{64440492-4C8B-11D1-8B70-080036B11A03}]\nProp9=19,0\n"), None);
+        assert_eq!(folder_rating("[{64440492-4C8B-11D1-8B70-080036B11A03}]\nProp9=50\n"), Some(50));
+        assert_eq!(folder_rating("[.ShellClassInfo]\nProp9=19,99\n"), None);
     }
 
     #[test]

@@ -42,6 +42,9 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         w.window?.makeKeyAndOrderFront(nil)
     }
 
+    /// ⌘W is Close Tab in the menu bar, which only a browser window answered: here it closes the window.
+    @objc func closeTab(_ sender: Any?) { window?.performClose(sender) }
+
     enum Page: Int, CaseIterable {
         case general, permissions, details, hashes
 
@@ -317,8 +320,8 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         let u = urls[0]
         let folder = Self.isFolder(u)
         let v = try? u.resourceValues(forKeys: [
-            .localizedTypeDescriptionKey, .contentTypeKey, .fileSizeKey, .totalFileAllocatedSizeKey, .creationDateKey,
-            .contentModificationDateKey, .contentAccessDateKey, .isHiddenKey, .isUserImmutableKey, .tagNamesKey, .volumeIsRootFileSystemKey,
+            .isDirectoryKey, .localizedTypeDescriptionKey, .contentTypeKey, .fileSizeKey, .totalFileAllocatedSizeKey, .creationDateKey,
+            .contentModificationDateKey, .contentAccessDateKey, .isHiddenKey, .isUserImmutableKey, .hasHiddenExtensionKey, .tagNamesKey, .volumeIsRootFileSystemKey,
         ])
 
         // the icon and the name, renamed in place on Return
@@ -339,20 +342,19 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         if !folder, !u.pathExtension.isEmpty { kind += " (.\(u.pathExtension))" }
         var rows: [(String, NSView)] = [(String(localized: "Type"), value(kind))]
         if !folder {
-            let app = NSWorkspace.shared.urlForApplication(toOpen: u)
-            let appName = app.map { fm.displayName(atPath: $0.path) } ?? String(localized: "Not chosen")
-            rows.append((String(localized: "Opens with"), row([value(appName), button(String(localized: "Change…")) { [weak self] in self?.changeApp() }])))
+            rows.append((String(localized: "Opens with"), openWithControl(for: u)))
         }
         rows.append((String(localized: "Location"), value(u.deletingLastPathComponent().path)))
         if folder {
             rows += [(String(localized: "Size"), sizeValue), (String(localized: "Size on disk"), diskValue), (String(localized: "Contents"), contentsValue)]
         } else {
-            sizeValue.stringValue = Self.long(UInt64(v?.fileSize ?? 0))
-            diskValue.stringValue = Self.long(UInt64(v?.totalFileAllocatedSize ?? 0))
+            sizeValue.stringValue = v.map { Self.long(UInt64($0.fileSize ?? 0)) } ?? "—"
+            diskValue.stringValue = v.map { Self.long(UInt64($0.totalFileAllocatedSize ?? 0)) } ?? "—"
             rows += [(String(localized: "Size"), sizeValue), (String(localized: "Size on disk"), diskValue)]
         }
         card(rows)
-        if folder { measure() }
+        // a package (an app) is a folder on the disk, with no size of its own
+        if folder { measure() } else if v?.isDirectory == true { measurePackage(u) }
 
         card([
             (String(localized: "Created"), value(Self.when(v?.creationDate))),
@@ -366,7 +368,14 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
             self?.set(.isUserImmutableKey, on)
         }
         let hidden = check(String(localized: "Hidden"), v?.isHidden == true) { [weak self] on in self?.set(.isHiddenKey, on) }
-        let list = NSStackView(views: [locked, hidden])
+        var attrViews: [NSView] = [locked, hidden]
+        if !u.pathExtension.isEmpty {
+            let hideExt = check(String(localized: "Hide extension"), v?.hasHiddenExtension == true) { [weak self] on in
+                self?.set(.hasHiddenExtensionKey, on)
+            }
+            attrViews.append(hideExt)
+        }
+        let list = NSStackView(views: attrViews)
         list.orientation = .vertical
         list.alignment = .leading
         list.spacing = 6
@@ -378,6 +387,15 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         }
 
         // a downloaded file: where it came from, and Unblock (Gatekeeper's quarantine)
+        section(String(localized: "Comments"))
+        let comment = NSTextField(string: Self.finderComment(u))
+        comment.placeholderString = String(localized: "Add a Finder comment…")
+        comment.font = .systemFont(ofSize: 12)
+        comment.bezelStyle = .roundedBezel
+        comment.target = self
+        comment.action = #selector(commentEdited(_:))
+        add(comment)
+
         if Self.quarantined(u) {
             section(String(localized: "Security"))
             let note = value(String(localized: "This item came from another computer or the internet. macOS checks it with Gatekeeper and asks before opening it."))
@@ -397,6 +415,38 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
     }
 
     nonisolated private static func quarantined(_ u: URL) -> Bool { getxattr(u.path, "com.apple.quarantine", nil, 0, 0, 0) > 0 }
+
+    private static let commentAttr = "com.apple.metadata:kMDItemFinderComment"
+
+    nonisolated private static func finderComment(_ u: URL) -> String {
+        let len = getxattr(u.path, commentAttr, nil, 0, 0, 0)
+        guard len > 0 else { return "" }
+        var data = Data(count: len)
+        let got = data.withUnsafeMutableBytes { buf in
+            getxattr(u.path, commentAttr, buf.baseAddress, len, 0, 0)
+        }
+        guard got > 0 else { return "" }
+        if let str = try? PropertyListSerialization.propertyList(from: data, format: nil) as? String {
+            return str
+        }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    @objc private func commentEdited(_ field: NSTextField) {
+        let u = urls[0]
+        let text = field.stringValue
+        if text.isEmpty {
+            _ = removexattr(u.path, Self.commentAttr, 0)
+            return
+        }
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: text, format: .binary, options: 0) else { return }
+        let rc = data.withUnsafeBytes { buf in
+            setxattr(u.path, Self.commentAttr, buf.baseAddress, data.count, 0, 0)
+        }
+        if rc != 0 {
+            fail(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
+        }
+    }
 
     /// Size, size on disk and contents of everything selected, down every folder, updated as it
     /// goes ("Calculating…" until the end).
@@ -452,6 +502,23 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         }
     }
 
+    /// Size and size on disk of a package, with the list's walk: measure() would download folders still in the cloud.
+    private func measurePackage(_ u: URL) {
+        [sizeValue, diskValue].forEach { $0.stringValue = String(localized: "Calculating…") }
+        let token = work
+        DispatchQueue.global(qos: .userInitiated).async {
+            let size = folderSize(path: u.path)
+            let disk = folderSizeWith(path: u.path, onDisk: true)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard token == self.work else { return }
+                    self.sizeValue.stringValue = Self.long(size)
+                    self.diskValue.stringValue = Self.long(disk)
+                }
+            }
+        }
+    }
+
     @objc private func renamed(_ field: NSTextField) {
         let u = urls[0]
         let name = field.stringValue.trimmingCharacters(in: .whitespaces)
@@ -471,28 +538,92 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         do {
             for u in urls {
                 var v = URLResourceValues()
-                if key == .isHiddenKey { v.isHidden = on } else { v.isUserImmutable = on }
+                if key == .isHiddenKey {
+                    v.isHidden = on
+                } else if key == .hasHiddenExtensionKey {
+                    v.hasHiddenExtension = on
+                } else {
+                    v.isUserImmutable = on
+                }
                 var url = u
                 try url.setResourceValues(v)
             }
         } catch { fail(error) }
     }
 
-    /// Chooses the app for every file of this type (as Finder's "Change All…").
-    private func changeApp() {
+    /// Per-file app picker (`setDefaultApplication(at:toOpenFileAt:)`) plus "Change All…" for the type.
+    private func openWithControl(for u: URL) -> NSStackView {
+        let ws = NSWorkspace.shared
+        let fm = FileManager.default
+        let current = ws.urlForApplication(toOpen: u)?.standardizedFileURL
+        var apps = ws.urlsForApplications(toOpen: u).map { $0.standardizedFileURL }
+        if let current, !apps.contains(current) { apps.insert(current, at: 0) }
+        apps.sort { fm.displayName(atPath: $0.path).localizedCaseInsensitiveCompare(fm.displayName(atPath: $1.path)) == .orderedAscending }
+
+        let pop = NSPopUpButton(frame: .zero, pullsDown: false)
+        pop.controlSize = .small
+        pop.font = .systemFont(ofSize: 12)
+        for app in apps {
+            let item = NSMenuItem(title: fm.displayName(atPath: app.path), action: nil, keyEquivalent: "")
+            item.representedObject = app
+            let img = ws.icon(forFile: app.path)
+            img.size = NSSize(width: 14, height: 14)
+            item.image = img
+            pop.menu?.addItem(item)
+        }
+        if apps.isEmpty {
+            pop.addItem(withTitle: String(localized: "Not chosen"))
+        }
+        pop.menu?.addItem(.separator())
+        let other = NSMenuItem(title: String(localized: "Other…"), action: nil, keyEquivalent: "")
+        pop.menu?.addItem(other)
+        if let current, let idx = apps.firstIndex(of: current) {
+            pop.selectItem(at: idx)
+        }
+        pop.target = self
+        pop.action = #selector(openWithPicked(_:))
+
+        let changeAll = button(String(localized: "Change All…")) { [weak self] in self?.changeAllApps() }
+        changeAll.isEnabled = current != nil && !u.pathExtension.isEmpty
+        return row([pop, changeAll])
+    }
+
+    @objc private func openWithPicked(_ sender: NSPopUpButton) {
         let u = urls[0]
-        let panel = NSOpenPanel()
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.allowedContentTypes = [.application]
-        panel.prompt = String(localized: "Choose")
-        panel.message = String(localized: "Choose the app that opens every “.\(u.pathExtension)” file.")
-        panel.beginSheetModal(for: window!) { [weak self] r in
-            guard r == .OK, let app = panel.url, let type = (try? u.resourceValues(forKeys: [.contentTypeKey]))?.contentType else { return }
-            NSWorkspace.shared.setDefaultApplication(at: app, toOpen: type) { error in
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        if let error { self?.fail(error) } else { self?.build() }
-                    }
+        if let app = sender.selectedItem?.representedObject as? URL {
+            setAppForFile(app, u)
+        } else {
+            let panel = NSOpenPanel()
+            panel.directoryURL = URL(fileURLWithPath: "/Applications")
+            panel.allowedContentTypes = [.application]
+            panel.prompt = String(localized: "Choose")
+            panel.message = String(localized: "Choose the app that opens “\(u.lastPathComponent)”.")
+            panel.beginSheetModal(for: window!) { [weak self] r in
+                guard r == .OK, let app = panel.url else { self?.build(); return }
+                self?.setAppForFile(app, u)
+            }
+        }
+    }
+
+    private func setAppForFile(_ app: URL, _ u: URL) {
+        NSWorkspace.shared.setDefaultApplication(at: app, toOpenFileAt: u) { error in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let error { self.fail(error) } else { self.build() }
+                }
+            }
+        }
+    }
+
+    /// Applies the current app to every file of this type (as Finder's "Change All…").
+    private func changeAllApps() {
+        let u = urls[0]
+        guard let app = NSWorkspace.shared.urlForApplication(toOpen: u),
+              let type = (try? u.resourceValues(forKeys: [.contentTypeKey]))?.contentType else { return }
+        NSWorkspace.shared.setDefaultApplication(at: app, toOpen: type) { error in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let error { self.fail(error) } else { self.build() }
                 }
             }
         }
@@ -531,6 +662,13 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         }
     }
 
+    /// `mode` with the read and write bits of one party (`shift` 6 owner, 3 group, 0 everyone) set to `bits`. Nothing
+    /// in a folder can be reached without its run bit, so that one goes with any access, as in Finder.
+    nonisolated static func mode(_ mode: Int, giving bits: Int, shift: Int, folder: Bool) -> Int {
+        guard folder else { return mode & ~(6 << shift) | (bits << shift) }
+        return mode & ~(7 << shift) | ((bits == 0 ? 0 : bits | 1) << shift)
+    }
+
     private func buildPermissions() {
         let u = urls[0]
         guard let a = try? FileManager.default.attributesOfItem(atPath: u.path) else {
@@ -541,9 +679,9 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         let owner = a[.ownerAccountName] as? String ?? "—"
         let group = a[.groupOwnerAccountName] as? String ?? "—"
         let mine = owner == NSUserName()
+        let folder = a[.type] as? FileAttributeType == .typeDirectory
 
-        // who may do what: the owner, the group, everyone else (each the read/write bits; the
-        // run bit is kept as it is)
+        // who may do what: the owner, the group, everyone else (each the read/write bits)
         let who: [(String, Int)] = [
             (String(localized: "\(owner) (Owner)"), 6), (String(localized: "\(group) (Group)"), 3), (String(localized: "Everyone"), 0),
         ]
@@ -558,8 +696,8 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
             let handler = ClosureTarget { [weak self, weak pop] in
                 guard let self, let pop, let access = Access(rawValue: pop.indexOfSelectedItem) else { return }
                 let current = (try? FileManager.default.attributesOfItem(atPath: u.path)[.posixPermissions] as? Int) ?? mode
-                let kept = current & ~(6 << shift)
-                do { try FileManager.default.setAttributes([.posixPermissions: kept | (access.bits << shift)], ofItemAtPath: u.path) } catch { self.fail(error) }
+                let new = Self.mode(current, giving: access.bits, shift: shift, folder: folder)
+                do { try FileManager.default.setAttributes([.posixPermissions: new], ofItemAtPath: u.path) } catch { self.fail(error) }
                 self.build()
             }
             pop.target = handler
